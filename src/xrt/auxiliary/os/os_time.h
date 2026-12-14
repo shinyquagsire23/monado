@@ -219,6 +219,9 @@ struct os_precise_sleeper
 {
 #if defined(XRT_OS_WINDOWS)
 	HANDLE timer;
+#elif defined(XRT_OS_OSX)
+	uint32_t tb_numer;
+	uint32_t tb_denom;
 #else
 	int unused_;
 #endif
@@ -229,6 +232,13 @@ os_precise_sleeper_init(struct os_precise_sleeper *ops)
 {
 #if defined(XRT_OS_WINDOWS)
 	ops->timer = CreateWaitableTimer(NULL, TRUE, NULL);
+#elif defined(XRT_OS_OSX)
+	mach_timebase_info_data_t tb = {0, 0};
+	mach_timebase_info(&tb);
+	ops->tb_numer = tb.numer;
+	ops->tb_denom = tb.denom;
+#else
+	(void)ops;
 #endif
 }
 
@@ -240,6 +250,8 @@ os_precise_sleeper_deinit(struct os_precise_sleeper *ops)
 		CloseHandle(ops->timer);
 		ops->timer = NULL;
 	}
+#else
+	(void)ops;
 #endif
 }
 
@@ -258,6 +270,27 @@ os_precise_sleeper_nanosleep(struct os_precise_sleeper *ops, int32_t nsec)
 			return;
 		}
 	}
+#elif defined(XRT_OS_OSX)
+	if (nsec > 0) {
+		uint32_t numer = ops ? ops->tb_numer : 0;
+		uint32_t denom = ops ? ops->tb_denom : 0;
+		if (numer == 0 || denom == 0) {
+			mach_timebase_info_data_t tb = {0, 0};
+			mach_timebase_info(&tb);
+			numer = tb.numer;
+			denom = tb.denom;
+			if (ops != NULL) {
+				ops->tb_numer = numer;
+				ops->tb_denom = denom;
+			}
+		}
+		if (numer != 0) {
+			uint64_t ticks = ((uint64_t)nsec * (uint64_t)denom) / (uint64_t)numer;
+			mach_wait_until(mach_absolute_time() + ticks);
+			return;
+		}
+	}
+	return;
 #endif
 	// If we fall through from an implementation, or there's no implementation needed for a platform, we
 	// delegate to the regular os_nanosleep.
