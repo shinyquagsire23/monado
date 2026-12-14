@@ -85,6 +85,9 @@ static const char *required_device_extensions[] = {
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_WIN32_HANDLE)
     VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
 
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+    VK_EXT_METAL_OBJECTS_EXTENSION_NAME,
+
 #else
 #error "Need port!"
 #endif
@@ -96,6 +99,8 @@ static const char *required_device_extensions[] = {
     VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME, //
     VK_KHR_EXTERNAL_FENCE_WIN32_EXTENSION_NAME,     //
 
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+
 #else
 #error "Need port!"
 #endif
@@ -104,6 +109,7 @@ static const char *required_device_extensions[] = {
 static const char *optional_device_extensions[] = {
     VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, //
     VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME,   //
+    "VK_KHR_portability_subset",             //
 
 // Platform version of "external_fence" and "external_semaphore"
 #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)      // Optional
@@ -111,6 +117,7 @@ static const char *optional_device_extensions[] = {
     VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,     //
 
 #elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_WIN32_HANDLE) // Not optional
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
 
 #else
 #error "Need port!"

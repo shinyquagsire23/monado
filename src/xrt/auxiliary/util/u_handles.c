@@ -20,6 +20,10 @@
  *
  */
 
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL) || defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD) || defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
 #include <errno.h>
 #include <string.h>
@@ -100,6 +104,20 @@ ref_graphics_handle(xrt_graphics_buffer_handle_t handle)
 #define release_graphics_handle(HANDLE) fd_close(HANDLE, __FILE__, __LINE__, __func__)
 #define ref_graphics_handle(HANDLE) fd_dup(HANDLE, __FILE__, __LINE__, __func__)
 
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+
+static inline void
+release_graphics_handle(xrt_graphics_buffer_handle_t handle)
+{
+	CFRelease((CFTypeRef)handle);
+}
+
+static inline xrt_graphics_buffer_handle_t
+ref_graphics_handle(xrt_graphics_buffer_handle_t handle)
+{
+	return (xrt_graphics_buffer_handle_t)CFRetain((CFTypeRef)handle);
+}
+
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_WIN32_HANDLE)
 
 static inline void
@@ -159,6 +177,20 @@ u_graphics_buffer_unref(xrt_graphics_buffer_handle_t *handle_ptr)
 // To get the right function name and location.
 #define release_sync_handle(HANDLE) fd_close(HANDLE, __FILE__, __LINE__, __func__)
 #define ref_sync_handle(HANDLE) fd_dup(HANDLE, __FILE__, __LINE__, __func__)
+
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+
+static inline void
+release_sync_handle(xrt_graphics_sync_handle_t handle)
+{
+	CFRelease((CFTypeRef)handle);
+}
+
+static inline xrt_graphics_sync_handle_t
+ref_sync_handle(xrt_graphics_sync_handle_t handle)
+{
+	return (xrt_graphics_sync_handle_t)CFRetain((CFTypeRef)handle);
+}
 
 #elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_WIN32_HANDLE)
 

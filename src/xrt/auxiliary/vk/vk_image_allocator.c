@@ -62,6 +62,8 @@ get_image_memory_handle_type(void)
 	return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_KHR;
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
 	return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR;
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+	return 0;
 #else
 #error "need port"
 #endif
@@ -160,6 +162,14 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	 * Create the image.
 	 */
 
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+	VkExportMetalObjectCreateInfoEXT export_metal_tex_info = {
+	    .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+	    .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT,
+	    .pNext = next_chain,
+	};
+	CHAIN(export_metal_tex_info);
+#else
 	VkExternalMemoryHandleTypeFlags memory_handle_type = get_image_memory_handle_type();
 
 	VkExternalMemoryImageCreateInfoKHR external_memory_image_create_info = {
@@ -168,6 +178,7 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	    .pNext = next_chain,
 	};
 	CHAIN(external_memory_image_create_info);
+#endif
 
 	// Format list helper needed for the below.
 	struct format_list_helper flh = XRT_STRUCT_INIT;
@@ -353,12 +364,14 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 		CHAIN(dedicated_memory_info);
 	}
 
+#if !defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
 	// In->pNext
 	VkExportMemoryAllocateInfo export_alloc_info = {
 	    .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_KHR,
 	    .handleTypes = memory_handle_type,
 	};
 	CHAIN(export_alloc_info);
+#endif
 
 	ret = vk_alloc_and_bind_image_memory(   //
 	    vk,                                 // vk_bundle
@@ -424,7 +437,9 @@ vk_ic_allocate(struct vk_bundle *vk,
 		}
 
 		VK_NAME_IMAGE(vk, out_vkic->images[i].handle, "vk_image_collection image");
-		VK_NAME_DEVICE_MEMORY(vk, out_vkic->images[i].memory, "vk_image_collection device_memory");
+		if (out_vkic->images[i].memory != VK_NULL_HANDLE) {
+			VK_NAME_DEVICE_MEMORY(vk, out_vkic->images[i].memory, "vk_image_collection device_memory");
+		}
 	}
 
 	// Set the fields.
@@ -492,7 +507,9 @@ vk_ic_from_natives(struct vk_bundle *vk,
 		}
 
 		VK_NAME_IMAGE(vk, out_vkic->images[i].handle, "vk_image_collection image");
-		VK_NAME_DEVICE_MEMORY(vk, out_vkic->images[i].memory, "vk_image_collection device_memory");
+		if (out_vkic->images[i].memory != VK_NULL_HANDLE) {
+			VK_NAME_DEVICE_MEMORY(vk, out_vkic->images[i].memory, "vk_image_collection device_memory");
+		}
 
 		native_images[i].handle = buf;
 	}
@@ -544,8 +561,13 @@ vk_ic_get_handles(struct vk_bundle *vk,
 
 	size_t i = 0;
 	for (; i < vkic->image_count && i < max_handles; i++) {
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+		ret = vk_get_native_handle_from_image(vk, vkic->images[i].handle, &out_handles[i]);
+		VK_CHK_ONLY_PRINT(ret, "vk_get_native_handle_from_image");
+#else
 		ret = vk_get_native_handle_from_device_memory(vk, vkic->images[i].memory, &out_handles[i]);
 		VK_CHK_ONLY_PRINT(ret, "vk_get_native_handle_from_device_memory");
+#endif
 		if (ret != VK_SUCCESS) {
 			break;
 		}

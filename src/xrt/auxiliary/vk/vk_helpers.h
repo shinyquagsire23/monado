@@ -156,6 +156,12 @@ struct vk_bundle
 		bool color_image_export_ahardwarebuffer;
 		bool depth_image_import_ahardwarebuffer;
 		bool depth_image_export_ahardwarebuffer;
+
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+		bool color_image_import_metal;
+		bool color_image_export_metal;
+		bool depth_image_import_metal;
+		bool depth_image_export_metal;
 #endif
 
 #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
@@ -175,6 +181,8 @@ struct vk_bundle
 
 		bool timeline_semaphore_d3d12_fence;
 		bool timeline_semaphore_win32_handle;
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+		bool timeline_semaphore_metal;
 #else
 #error "Need port for fence sync handles checkers"
 #endif
@@ -909,6 +917,13 @@ XRT_CHECK_RESULT VkResult
 vk_get_native_handle_from_device_memory(struct vk_bundle *vk,
                                         VkDeviceMemory device_memory,
                                         xrt_graphics_buffer_handle_t *out_handle);
+
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+XRT_CHECK_RESULT VkResult
+vk_get_native_handle_from_image(struct vk_bundle *vk,
+                                VkImage image,
+                                xrt_graphics_buffer_handle_t *out_handle);
+#endif
 
 /*!
  * @ingroup aux_vk

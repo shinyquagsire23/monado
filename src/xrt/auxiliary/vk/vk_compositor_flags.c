@@ -83,6 +83,8 @@ vk_cb_get_buffer_external_handle_type(struct vk_bundle *vk)
 	return VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_WIN32_HANDLE)
 	return VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+	return 0;
 #else
 #error "need port"
 #endif
@@ -233,6 +235,10 @@ vk_csci_get_image_external_handle_type(struct vk_bundle *vk, struct xrt_image_na
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_WIN32_HANDLE)
 	return (xin && xin->is_dxgi_handle) ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT
 	                                    : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+	(void)vk;
+	(void)xin;
+	return 0;
 #else
 #error "need port"
 #endif
@@ -248,6 +254,17 @@ vk_csci_get_image_external_support(struct vk_bundle *vk,
 {
 	VkImageUsageFlags image_usage = vk_csci_get_image_usage_flags(vk, image_format, bits);
 
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+	(void)handle_type;
+	bool supported = (image_usage != 0) && vk->has_EXT_metal_objects;
+	if (out_importable) {
+		*out_importable = supported;
+	}
+	if (out_exportable) {
+		*out_exportable = supported;
+	}
+	return;
+#else
 	// In->pNext
 	VkPhysicalDeviceExternalImageFormatInfo external_image_format_info = {
 	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
@@ -297,6 +314,7 @@ vk_csci_get_image_external_support(struct vk_bundle *vk,
 	if (out_exportable) {
 		*out_exportable = (features & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0;
 	}
+#endif
 }
 
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
@@ -402,6 +420,9 @@ vk_csci_is_format_supported(struct vk_bundle *vk,
 	 * Check exportability.
 	 */
 
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+	return vk->has_EXT_metal_objects;
+#else
 	VkExternalMemoryHandleTypeFlags handle_type = vk_csci_get_image_external_handle_type(vk, NULL);
 	VkResult ret;
 
@@ -459,4 +480,5 @@ vk_csci_is_format_supported(struct vk_bundle *vk,
 	}
 
 	return true;
+#endif
 }

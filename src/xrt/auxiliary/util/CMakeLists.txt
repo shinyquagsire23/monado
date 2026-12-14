@@ -157,6 +157,10 @@ target_link_libraries(
 		aux_math
 	)
 
+if(APPLE)
+	target_link_libraries(aux_util PUBLIC "-framework CoreFoundation")
+endif()
+
 # Only uses normal Windows libraries, doesn't add anything extra.
 if(WIN32)
 	target_sources(aux_util PRIVATE u_windows.c u_windows.h)

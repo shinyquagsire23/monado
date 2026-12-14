@@ -557,6 +557,9 @@ static const char *optional_instance_extensions[] = {
 #if defined VK_EXT_debug_utils && !defined NDEBUG
     VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
 #endif
+#ifdef VK_KHR_portability_enumeration
+    VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
+#endif
 };
 
 // Note: Keep synchronized with comp_vk_glue - we should have everything they
@@ -583,6 +586,9 @@ static const char *required_device_extensions[] = {
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_WIN32_HANDLE)
     VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
 
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+    VK_EXT_METAL_OBJECTS_EXTENSION_NAME,
+
 #else
 #error "Need port!"
 #endif
@@ -594,6 +600,8 @@ static const char *required_device_extensions[] = {
     VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
     VK_KHR_EXTERNAL_FENCE_WIN32_EXTENSION_NAME,
 
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL) // Shared via VK_EXT_metal_objects
+
 #else
 #error "Need port!"
 #endif
@@ -602,6 +610,7 @@ static const char *required_device_extensions[] = {
 static const char *optional_device_extensions[] = {
     VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, //
     VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME,   //
+    "VK_KHR_portability_subset",             //
 
 // Platform version of "external_fence" and "external_semaphore"
 #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
@@ -609,6 +618,7 @@ static const char *optional_device_extensions[] = {
     VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,     //
 
 #elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_WIN32_HANDLE) // Not optional
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)        // Shared via VK_EXT_metal_objects
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_AHARDWAREBUFFER)
 #if defined(VK_ANDROID_external_format_resolve)
     // Requires Vulkan 1.3.268.1

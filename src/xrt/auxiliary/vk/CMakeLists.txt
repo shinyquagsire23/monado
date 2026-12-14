@@ -82,6 +82,10 @@ target_include_directories(aux_vk PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(aux_vk PUBLIC xrt-external-vulkan-headers aux_os aux_util)
 target_link_libraries(aux_vk PRIVATE xrt-external-vulkan-loader)
 
+if(APPLE)
+	target_link_libraries(aux_vk PUBLIC "-framework CoreFoundation")
+endif()
+
 if(ANDROID)
 	target_link_libraries(aux_vk PUBLIC aux_android)
 	target_link_libraries(aux_vk PUBLIC ${ANDROID_LIBRARY})

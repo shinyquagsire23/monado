@@ -17,6 +17,10 @@
  */
 
 #include "xrt/xrt_compositor.h"
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+
 #include "xrt/xrt_handles.h"
 
 #include "util/u_debug.h"
@@ -439,11 +443,24 @@ vk_create_image_from_native(struct vk_bundle *vk,
 		image_create_flags |= VK_IMAGE_CREATE_PROTECTED_BIT;
 	}
 
+	const void *image_pnext = NULL;
+
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+	VkImportMetalTextureInfoEXT import_metal_texture_info = {
+	    .sType = VK_STRUCTURE_TYPE_IMPORT_METAL_TEXTURE_INFO_EXT,
+	    .pNext = NULL,
+	    .plane = VK_IMAGE_ASPECT_PLANE_0_BIT,
+	    .mtlTexture = (MTLTexture_id)image_native->handle,
+	};
+	image_pnext = &import_metal_texture_info;
+#else
 	// In->pNext
 	VkExternalMemoryImageCreateInfoKHR external_memory_image_create_info = {
 	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO_KHR,
 	    .handleTypes = handle_type,
 	};
+	image_pnext = &external_memory_image_create_info;
+#endif
 
 #ifdef VK_KHR_image_format_list
 	VkFormat formats[XRT_MAX_SWAPCHAIN_CREATE_INFO_FORMAT_LIST_COUNT] = {0};
@@ -459,8 +476,8 @@ vk_create_image_from_native(struct vk_bundle *vk,
 	const bool has_mutable_format_list =
 	    has_mutable_usage && vk->has_KHR_image_format_list && info->format_count > 0;
 	if (has_mutable_format_list) {
-		image_format_list_create_info.pNext = external_memory_image_create_info.pNext;
-		external_memory_image_create_info.pNext = &image_format_list_create_info;
+		image_format_list_create_info.pNext = image_pnext;
+		image_pnext = &image_format_list_create_info;
 	}
 #endif
 
@@ -472,15 +489,15 @@ vk_create_image_from_native(struct vk_bundle *vk,
 	const bool has_tiling_control =
 	    (info->create & XRT_SWAPCHAIN_CREATE_TILING_MAX_PERFORMANCE) != 0 && vk->features.image_tiling_control;
 	if (has_tiling_control) {
-		image_tiling_control_create_info.pNext = external_memory_image_create_info.pNext;
-		external_memory_image_create_info.pNext = &image_tiling_control_create_info;
+		image_tiling_control_create_info.pNext = image_pnext;
+		image_pnext = &image_tiling_control_create_info;
 	}
 #endif
 
 	// In
 	VkImageCreateInfo vk_info = {
 	    .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-	    .pNext = &external_memory_image_create_info,
+	    .pNext = image_pnext,
 	    .flags = image_create_flags,
 	    .imageType = VK_IMAGE_TYPE_2D,
 	    .format = image_format,
@@ -502,6 +519,19 @@ vk_create_image_from_native(struct vk_bundle *vk,
 		return ret;
 	}
 
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+	/*
+	 * In MoltenVK (VK_EXT_metal_objects), VkImportMetalTextureInfoEXT binds the
+	 * imported id<MTLTexture> directly to MVKImage during vkCreateImage.
+	 * Calling vkAllocateMemory + vkBindImageMemory afterwards would overwrite
+	 * MVKImage's texture with a brand-new unshared allocation!
+	 */
+	(void)handle_type;
+	u_graphics_buffer_unref(&image_native->handle);
+	*out_mem = VK_NULL_HANDLE;
+	*out_image = image;
+	return VK_SUCCESS;
+#else
 	VkMemoryRequirements requirements = {0};
 	vk->vkGetImageMemoryRequirements(vk->device, image, &requirements);
 
@@ -612,6 +642,7 @@ vk_create_image_from_native(struct vk_bundle *vk,
 
 	*out_image = image;
 	return ret;
+#endif
 }
 
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
@@ -684,6 +715,51 @@ get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt
 	*out_handle = handle;
 
 	return ret;
+}
+
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+
+static VkResult
+get_device_memory_handle(struct vk_bundle *vk, VkDeviceMemory device_memory, xrt_graphics_buffer_handle_t *out_handle)
+{
+	(void)vk;
+	(void)device_memory;
+	*out_handle = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
+	return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+XRT_CHECK_RESULT VkResult
+vk_get_native_handle_from_image(struct vk_bundle *vk,
+                                VkImage image,
+                                xrt_graphics_buffer_handle_t *out_handle)
+{
+	if (vk->vkExportMetalObjectsEXT == NULL) {
+		VK_ERROR(vk, "vkExportMetalObjectsEXT is NULL (VK_EXT_metal_objects not enabled)");
+		return VK_ERROR_EXTENSION_NOT_PRESENT;
+	}
+
+	VkExportMetalTextureInfoEXT tex_info = {
+	    .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT,
+	    .pNext = NULL,
+	    .image = image,
+	    .imageView = VK_NULL_HANDLE,
+	    .bufferView = VK_NULL_HANDLE,
+	    .plane = VK_IMAGE_ASPECT_PLANE_0_BIT,
+	    .mtlTexture = NULL,
+	};
+	VkExportMetalObjectsInfoEXT export_info = {
+	    .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT,
+	    .pNext = &tex_info,
+	};
+
+	vk->vkExportMetalObjectsEXT(vk->device, &export_info);
+	if (tex_info.mtlTexture == NULL) {
+		VK_ERROR(vk, "vkExportMetalObjectsEXT returned NULL mtlTexture");
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
+	*out_handle = (xrt_graphics_buffer_handle_t)CFRetain((CFTypeRef)tex_info.mtlTexture);
+	return VK_SUCCESS;
 }
 #else
 #error "Needs port"

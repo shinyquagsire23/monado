@@ -19,7 +19,11 @@
 // platform!
 const char *xrt_gfx_vk_instance_extensions = VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME
     " " VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME " " VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME
-    " " VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+    " " VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME
+#if defined(XRT_OS_OSX) && defined(VK_KHR_portability_enumeration)
+    " " VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME
+#endif
+    ;
 
 // The device extensions do vary by platform, but in a very regular way.
 // This should match the list in comp_compositor, except it shouldn't include
@@ -42,6 +46,9 @@ const char *xrt_gfx_vk_device_extensions = VK_KHR_DEDICATED_ALLOCATION_EXTENSION
 
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_WIN32_HANDLE)
     " " VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME
+
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+    " " VK_EXT_METAL_OBJECTS_EXTENSION_NAME " VK_KHR_portability_subset"
 #else
 #error "Need port!"
 #endif
@@ -52,6 +59,9 @@ const char *xrt_gfx_vk_device_extensions = VK_KHR_DEDICATED_ALLOCATION_EXTENSION
 
 #elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_WIN32_HANDLE)
     " " VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME " " VK_KHR_EXTERNAL_FENCE_WIN32_EXTENSION_NAME;
+
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+    " " VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
 
 #else
 #error "Need port!"

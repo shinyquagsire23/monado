@@ -207,6 +207,19 @@ vk_print_external_handles_info(struct vk_bundle *vk, enum u_logging_level log_le
 	          vk->external.depth_image_export_ahardwarebuffer ? "true" : "false"      //
 	);                                                                                //
 
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+
+	U_LOG_IFL(log_level, vk->log_level,                                               //
+	          "Supported images:"                                                     //
+	          "\n\t%s:\n\t\tcolor import=%s export=%s\n\t\tdepth import=%s export=%s" //
+	          ,                                                                       //
+	          "VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT",                    //
+	          vk->external.color_image_import_metal ? "true" : "false",               //
+	          vk->external.color_image_export_metal ? "true" : "false",               //
+	          vk->external.depth_image_import_metal ? "true" : "false",               //
+	          vk->external.depth_image_export_metal ? "true" : "false"                //
+	);                                                                                //
+
 #endif
 
 #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
@@ -246,6 +259,13 @@ vk_print_external_handles_info(struct vk_bundle *vk, enum u_logging_level log_le
 	          vk->external.timeline_semaphore_d3d12_fence ? "true" : "false",   //
 	          "VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT(timeline)",   //
 	          vk->external.timeline_semaphore_win32_handle ? "true" : "false"); //
+
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+
+	U_LOG_IFL(log_level, vk->log_level,                                      //
+	          "Supported semaphores:\n\t%s: %s",                             //
+	          "VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT",      //
+	          vk->external.timeline_semaphore_metal ? "true" : "false");     //
 
 #else
 #error "Need port for fence sync handles printers"

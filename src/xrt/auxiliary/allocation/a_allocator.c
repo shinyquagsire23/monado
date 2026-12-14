@@ -30,13 +30,10 @@ a_allocator_allocate(struct vk_bundle *vk,
                      uint32_t image_count,
                      struct xrt_allocation_collection **out_xac)
 {
-#if defined(XRT_OS_LINUX) || defined(XRT_OS_WINDOWS) || defined(XRT_OS_ANDROID)
-	// On Linux, Windows, and Android, use Vulkan allocation collection.
+#if defined(XRT_OS_LINUX) || defined(XRT_OS_WINDOWS) || defined(XRT_OS_ANDROID) || defined(XRT_OS_OSX)
+	// On Linux, Windows, Android, and macOS (VK_EXT_metal_objects), use Vulkan allocation collection.
 	xrt_result_t xret = vk_xac_allocate(vk, xscci, image_count, out_xac);
 	XVK_CHK_ALWAYS_RET(xret, "vk_xac_allocate");
-#elif defined(XRT_OS_OSX)
-	// To not break the build on OSX for now.
-	return XRT_ERROR_ALLOCATION;
 #else
 #error "Unsupported platform"
 #endif
@@ -49,13 +46,10 @@ a_allocator_import_from_native_images(struct vk_bundle *vk,
                                       uint32_t image_count,
                                       struct xrt_allocation_collection **out_xac)
 {
-#if defined(XRT_OS_LINUX) || defined(XRT_OS_WINDOWS) || defined(XRT_OS_ANDROID)
+#if defined(XRT_OS_LINUX) || defined(XRT_OS_WINDOWS) || defined(XRT_OS_ANDROID) || defined(XRT_OS_OSX)
 	// Import from native images using Vulkan.
 	// This is platform-independent as it imports existing native handles.
 	return vk_xac_from_native_images(vk, xscci, native_images, image_count, out_xac);
-#elif defined(XRT_OS_OSX)
-	// To not break the build on OSX for now.
-	return XRT_ERROR_ALLOCATION;
 #else
 #error "Unsupported platform"
 #endif

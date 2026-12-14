@@ -11,6 +11,10 @@
 
 #include <xrt/xrt_handles.h>
 
+#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+
 #include "util/u_misc.h"
 #include "util/u_debug.h"
 
@@ -38,6 +42,9 @@ vk_get_semaphore_handle_type(struct vk_bundle *vk)
 	if (vk->external.binary_semaphore_win32_handle) {
 		return VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
 	}
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	(void)vk;
+	return 0;
 #else
 #error "Need to port semaphore type code."
 #endif
@@ -59,6 +66,9 @@ vk_get_timeline_semaphore_handle_type(struct vk_bundle *vk)
 	if (vk->external.timeline_semaphore_win32_handle) {
 		return VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
 	}
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	(void)vk;
+	return 0;
 #else
 #error "Need to port semaphore type code."
 #endif
@@ -82,6 +92,9 @@ vk_can_import_and_export_timeline_semaphore(struct vk_bundle *vk)
 		return false;
 	}
 
+#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	return vk->external.timeline_semaphore_metal;
+#else
 	// Supported handle type for import/export?
 	if (vk_get_timeline_semaphore_handle_type(vk) == 0) {
 		return false;
@@ -89,6 +102,7 @@ vk_can_import_and_export_timeline_semaphore(struct vk_bundle *vk)
 
 	// Everything points to yes!
 	return true;
+#endif
 #else
 	return false;
 #endif
@@ -104,6 +118,11 @@ vk_can_import_and_export_timeline_semaphore(struct vk_bundle *vk)
 XRT_CHECK_RESULT VkResult
 vk_create_and_submit_fence_native(struct vk_bundle *vk, xrt_graphics_sync_handle_t *out_native)
 {
+#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	(void)vk;
+	*out_native = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
+	return VK_ERROR_FEATURE_NOT_PRESENT;
+#else
 	xrt_graphics_sync_handle_t native = XRT_GRAPHICS_SYNC_HANDLE_INVALID;
 	VkFence fence = VK_NULL_HANDLE;
 	VkResult ret;
@@ -206,6 +225,7 @@ vk_create_and_submit_fence_native(struct vk_bundle *vk, xrt_graphics_sync_handle
 	*out_native = native;
 
 	return VK_SUCCESS;
+#endif
 }
 
 XRT_CHECK_RESULT static VkResult
@@ -219,6 +239,25 @@ create_semaphore_and_native(struct vk_bundle *vk,
 	VkSemaphore semaphore = VK_NULL_HANDLE;
 	VkResult ret;
 
+#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	(void)handle_type;
+	if (vk->vkExportMetalObjectsEXT == NULL) {
+		VK_ERROR(vk, "vkExportMetalObjectsEXT is NULL");
+		return VK_ERROR_EXTENSION_NOT_PRESENT;
+	}
+
+	VkExportMetalObjectCreateInfoEXT export_metal_info = {
+	    .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+	    .pNext = next,
+	    .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT,
+	};
+
+	VkSemaphoreCreateInfo semaphore_create_info = {
+	    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+	    .pNext = &export_metal_info,
+	    .flags = 0,
+	};
+#else
 	VkExportSemaphoreCreateInfo export_info = {
 	    .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
 	    .pNext = next,
@@ -230,6 +269,7 @@ create_semaphore_and_native(struct vk_bundle *vk,
 	    .pNext = &export_info,
 	    .flags = 0,
 	};
+#endif
 
 	ret = vk->vkCreateSemaphore( //
 	    vk->device,              // dev
@@ -267,6 +307,25 @@ create_semaphore_and_native(struct vk_bundle *vk,
 		vk->vkDestroySemaphore(vk->device, semaphore, NULL);
 		return ret;
 	}
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	VkExportMetalSharedEventInfoEXT shared_event_info = {
+	    .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_SHARED_EVENT_INFO_EXT,
+	    .pNext = NULL,
+	    .semaphore = semaphore,
+	    .event = VK_NULL_HANDLE,
+	    .mtlSharedEvent = NULL,
+	};
+	VkExportMetalObjectsInfoEXT objects_info = {
+	    .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT,
+	    .pNext = &shared_event_info,
+	};
+	vk->vkExportMetalObjectsEXT(vk->device, &objects_info);
+	if (shared_event_info.mtlSharedEvent == NULL) {
+		VK_ERROR(vk, "vkExportMetalObjectsEXT returned NULL mtlSharedEvent");
+		vk->vkDestroySemaphore(vk->device, semaphore, NULL);
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+	native = (xrt_graphics_sync_handle_t)CFRetain((CFTypeRef)shared_event_info.mtlSharedEvent);
 #else
 #error "Need to port semaphore creation code."
 #endif
@@ -305,11 +364,18 @@ vk_create_timeline_semaphore_and_native(struct vk_bundle *vk,
 {
 	VkExternalSemaphoreHandleTypeFlagBits handle_type = 0;
 
+#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	if (!vk->external.timeline_semaphore_metal) {
+		VK_ERROR(vk, "Metal timeline semaphore export/import not supported.");
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+#else
 	handle_type = vk_get_timeline_semaphore_handle_type(vk);
 	if (handle_type == 0) {
 		VK_ERROR(vk, "No timeline semaphore type supported for export/import.");
 		return VK_ERROR_FEATURE_NOT_PRESENT;
 	}
+#endif
 
 	VkSemaphoreTypeCreateInfo type_info = {
 	    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
@@ -337,6 +403,12 @@ vk_create_timeline_semaphore_and_native(struct vk_bundle *vk,
 XRT_CHECK_RESULT VkResult
 vk_create_fence_sync_from_native(struct vk_bundle *vk, xrt_graphics_sync_handle_t native, VkFence *out_fence)
 {
+#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	(void)vk;
+	(void)native;
+	*out_fence = VK_NULL_HANDLE;
+	return VK_ERROR_FEATURE_NOT_PRESENT;
+#else
 	VkFence fence = VK_NULL_HANDLE;
 	VkResult ret;
 
@@ -399,6 +471,7 @@ vk_create_fence_sync_from_native(struct vk_bundle *vk, xrt_graphics_sync_handle_
 	*out_fence = fence;
 
 	return VK_SUCCESS;
+#endif
 }
 
 XRT_CHECK_RESULT static VkResult
@@ -410,10 +483,23 @@ create_semaphore_from_native(struct vk_bundle *vk,
 {
 	VkResult ret;
 
+#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	(void)handle_type;
+	VkImportMetalSharedEventInfoEXT import_shared_event = {
+	    .sType = VK_STRUCTURE_TYPE_IMPORT_METAL_SHARED_EVENT_INFO_EXT,
+	    .pNext = next,
+	    .mtlSharedEvent = (MTLSharedEvent_id)native,
+	};
+	VkSemaphoreCreateInfo semaphore_create_info = {
+	    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+	    .pNext = &import_shared_event,
+	};
+#else
 	VkSemaphoreCreateInfo semaphore_create_info = {
 	    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
 	    .pNext = next,
 	};
+#endif
 
 	ret = vk->vkCreateSemaphore(vk->device, &semaphore_create_info, NULL, out_sem);
 	if (ret != VK_SUCCESS) {
@@ -450,6 +536,9 @@ create_semaphore_from_native(struct vk_bundle *vk,
 		vk->vkDestroySemaphore(vk->device, *out_sem, NULL);
 		return ret;
 	}
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	// MoltenVK retains mtlSharedEvent during vkCreateSemaphore; comp_semaphore owns and releases `native`.
+	(void)native;
 #else
 #error "Not implemented for this underlying handle type!"
 #endif
@@ -466,6 +555,11 @@ vk_create_semaphore_from_native(struct vk_bundle *vk, xrt_graphics_sync_handle_t
 	handle_type = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
 #elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_WIN32_HANDLE)
 	handle_type = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	(void)vk;
+	(void)native;
+	*out_sem = VK_NULL_HANDLE;
+	return VK_ERROR_FEATURE_NOT_PRESENT;
 #else
 #error "Not implemented for this underlying handle type!"
 #endif
@@ -484,11 +578,18 @@ vk_create_timeline_semaphore_from_native(struct vk_bundle *vk, xrt_graphics_sync
 {
 	VkExternalSemaphoreHandleTypeFlagBits handle_type = 0;
 
+#if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	if (!vk->external.timeline_semaphore_metal) {
+		VK_ERROR(vk, "Metal timeline semaphore export/import not supported.");
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+#else
 	handle_type = vk_get_timeline_semaphore_handle_type(vk);
 	if (handle_type == 0) {
 		VK_ERROR(vk, "No timeline semaphore type supported for export/import.");
 		return VK_ERROR_FEATURE_NOT_PRESENT;
 	}
+#endif
 
 	VkSemaphoreTypeCreateInfo type_info = {
 	    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,

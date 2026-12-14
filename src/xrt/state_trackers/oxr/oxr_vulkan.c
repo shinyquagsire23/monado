@@ -115,6 +115,9 @@ static const char *optional_vk_instance_extensions[] = {
 #if defined(VK_EXT_debug_utils)
     VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
 #endif
+#ifdef VK_KHR_portability_enumeration
+    VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
+#endif
 };
 
 // The device extensions do vary by platform, but in a very regular way.
@@ -140,6 +143,9 @@ static const char *required_vk_device_extensions[] = {
 
 #elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_WIN32_HANDLE)
     VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+    VK_EXT_METAL_OBJECTS_EXTENSION_NAME,
 #else
 #error "Need port!"
 #endif
@@ -151,16 +157,20 @@ static const char *required_vk_device_extensions[] = {
     VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
     VK_KHR_EXTERNAL_FENCE_WIN32_EXTENSION_NAME,
 
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+
 #else
 #error "Need port!"
 #endif
 };
 
 static const char *optional_device_extensions[] = {
+    "VK_KHR_portability_subset",
 #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
     VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,
 
 #elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_WIN32_HANDLE) // Not optional
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
 
 #else
 #error "Need port!"
@@ -285,6 +295,12 @@ oxr_vk_create_vulkan_instance(struct oxr_logger *log,
 	VkInstanceCreateInfo modified_info = *createInfo->vulkanCreateInfo;
 	modified_info.ppEnabledExtensionNames = u_extension_list_get_data(instance_ext_list);
 	modified_info.enabledExtensionCount = u_extension_list_get_size(instance_ext_list);
+
+#ifdef VK_KHR_portability_enumeration
+	if (u_extension_list_contains(instance_ext_list, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+		modified_info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+	}
+#endif
 
 	*vulkanResult = loaded_CreateInstance(&modified_info, createInfo->vulkanAllocator, vulkanInstance);
 

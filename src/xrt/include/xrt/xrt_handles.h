@@ -236,18 +236,13 @@ xrt_graphics_buffer_is_valid(xrt_graphics_buffer_handle_t handle)
  */
 #define XRT_GRAPHICS_BUFFER_HANDLE_INVALID NULL
 
-#elif defined(XRT_OS_ANDROID) && !defined(XRT_OS_ANDROID_USE_AHB) || defined(XRT_OS_LINUX) || defined(XRT_OS_OSX)
+#elif defined(XRT_OS_ANDROID) && !defined(XRT_OS_ANDROID_USE_AHB) || defined(XRT_OS_LINUX)
 
 /*!
  * The type underlying buffers shared between compositor clients and the main
  * compositor.
  *
  * On Linux, this is a file descriptor.
- *
- * We selected the graphics handle to be FDs on OSX because that allowed the
- * code to compile, but it's probably not what we want to actually use on OSX.
- * So we will need to change that down the line, as it looks like OSX uses byte
- * only arrays to share MTLTextures.
  */
 typedef int xrt_graphics_buffer_handle_t;
 
@@ -286,6 +281,46 @@ xrt_graphics_buffer_is_valid(xrt_graphics_buffer_handle_t handle)
  * @relates xrt_graphics_buffer_handle_t
  */
 #define XRT_GRAPHICS_BUFFER_HANDLE_INVALID (-1)
+
+#elif defined(XRT_OS_OSX)
+
+/*!
+ * The type underlying buffers shared between compositor clients and the main
+ * compositor on macOS (retained MTLTexture_id via VK_EXT_metal_objects).
+ */
+typedef void *xrt_graphics_buffer_handle_t;
+
+/*!
+ * Defined to allow detection of the underlying type.
+ *
+ * @relates xrt_graphics_buffer_handle_t
+ */
+#define XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL 1
+
+/*!
+ * MoltenVK retains the imported MTLTexture in setMTLTexture().
+ *
+ * @relates xrt_graphics_buffer_handle_t
+ */
+#define XRT_GRAPHICS_BUFFER_HANDLE_REFERENCE_ADDED_BY_VULKAN_IMPORT 1
+
+/*!
+ * Check whether a graphics buffer handle is valid.
+ *
+ * @public @memberof xrt_graphics_buffer_handle_t
+ */
+static inline bool
+xrt_graphics_buffer_is_valid(xrt_graphics_buffer_handle_t handle)
+{
+	return handle != NULL;
+}
+
+/*!
+ * An invalid value for a graphics buffer.
+ *
+ * @relates xrt_graphics_buffer_handle_t
+ */
+#define XRT_GRAPHICS_BUFFER_HANDLE_INVALID (NULL)
 
 #elif defined(XRT_OS_WINDOWS)
 
@@ -336,7 +371,28 @@ xrt_graphics_buffer_is_valid(xrt_graphics_buffer_handle_t handle)
 #error "Not yet implemented for this platform"
 #endif
 
-#ifdef XRT_OS_UNIX
+#if defined(XRT_OS_OSX)
+
+
+/*
+ *
+ * xrt_graphics_sync_handle_t (macOS MTLSharedEvent_id via VK_EXT_metal_objects)
+ *
+ */
+
+typedef void *xrt_graphics_sync_handle_t;
+
+#define XRT_GRAPHICS_SYNC_HANDLE_IS_METAL 1
+
+static inline bool
+xrt_graphics_sync_handle_is_valid(xrt_graphics_sync_handle_t handle)
+{
+	return handle != NULL;
+}
+
+#define XRT_GRAPHICS_SYNC_HANDLE_INVALID (NULL)
+
+#elif defined(XRT_OS_UNIX)
 
 
 /*

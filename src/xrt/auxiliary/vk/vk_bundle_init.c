@@ -381,6 +381,16 @@ fill_in_external_object_properties(struct vk_bundle *vk)
 	get_external_image_support(vk, true, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
 	                           &vk->external.depth_image_import_ahardwarebuffer,
 	                           &vk->external.depth_image_export_ahardwarebuffer);
+#elif defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_METAL)
+#ifdef VK_EXT_metal_objects
+	bool has_metal_objects = vk->has_EXT_metal_objects;
+#else
+	bool has_metal_objects = false;
+#endif
+	vk->external.color_image_import_metal = has_metal_objects;
+	vk->external.color_image_export_metal = has_metal_objects;
+	vk->external.depth_image_import_metal = has_metal_objects;
+	vk->external.depth_image_export_metal = has_metal_objects;
 #endif
 #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
 
@@ -416,6 +426,12 @@ fill_in_external_object_properties(struct vk_bundle *vk)
 	vk->external.timeline_semaphore_win32_handle = is_timeline_semaphore_bit_supported( //
 	    vk, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT);
 
+#elif defined(XRT_GRAPHICS_SYNC_HANDLE_IS_METAL)
+	/*
+	 * MoltenVK 1.2.4 creates timeline semaphores backed by private id<MTLEvent> unless imported;
+	 * in-process macOS runtime uses submit_fallback (vkQueueWaitIdle) so client frames commit immediately.
+	 */
+	vk->external.timeline_semaphore_metal = false;
 #else
 #error "Need port for fence sync handles checkers"
 #endif
@@ -1381,6 +1397,13 @@ vk_init_from_given(struct vk_bundle *vk,
 	if (timeline_semaphore_enabled) {
 		vk->has_KHR_timeline_semaphore = true;
 		vk->features.timeline_semaphore = true;
+	}
+#endif
+
+#if defined(VK_USE_PLATFORM_METAL_EXT) && defined(VK_EXT_metal_objects)
+	if (vk->vkGetDeviceProcAddr != NULL &&
+	    vk->vkGetDeviceProcAddr(vk->device, "vkExportMetalObjectsEXT") != NULL) {
+		vk->has_EXT_metal_objects = true;
 	}
 #endif
 
