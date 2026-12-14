@@ -367,8 +367,16 @@ render_resources_init(struct render_resources *r,
 	r->compute.target_binding = 2;
 	r->compute.ubo_binding = 3;
 
-	r->compute.layer.image_array_size =
-	    MIN(vk->limits.max_per_stage_descriptor_sampled_images, RENDER_MAX_IMAGES_SIZE);
+	uint32_t max_stage_samplers = MIN(vk->limits.max_per_stage_descriptor_samplers,
+	                                  vk->limits.max_per_stage_descriptor_sampled_images);
+#ifdef XRT_OS_OSX
+	// Metal shares the 128-entry [[texture(N)]] table across sampled + storage images
+	// and caps non-argument-buffer [[sampler(N)]] slots to 16 per stage.
+	if (max_stage_samplers > 16) {
+		max_stage_samplers = 16;
+	}
+#endif
+	r->compute.layer.image_array_size = MIN(max_stage_samplers, RENDER_MAX_IMAGES_SIZE);
 
 
 	/*

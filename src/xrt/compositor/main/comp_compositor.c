@@ -608,7 +608,15 @@ static const char *required_device_extensions[] = {
 };
 
 static const char *optional_device_extensions[] = {
+#ifndef XRT_OS_OSX
+    /*
+     * On macOS, os_monotonic_get_ns() uses CLOCK_MONOTONIC (mach_continuous_time, includes sleep),
+     * while MoltenVK's VK_GOOGLE_display_timing schedules [MTLCommandBuffer presentDrawable:atTime:]
+     * against CACurrentMediaTime() (mach_absolute_time, excludes sleep), which delays presentation
+     * hours/days into the future on any Mac that has slept since boot.
+     */
     VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, //
+#endif
     VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME,   //
     "VK_KHR_portability_subset",             //
 
