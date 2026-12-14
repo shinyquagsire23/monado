@@ -15,6 +15,12 @@
 #include "oxr_logger.h"
 #include "oxr_conversions.h"
 
+#include "xrt/xrt_config_os.h"
+
+#ifdef XRT_OS_OSX
+#include <dlfcn.h>
+#endif
+
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -451,6 +457,19 @@ XrResult
 oxr_poll_event(struct oxr_logger *log, struct oxr_instance *inst, XrEventDataBuffer *eventData)
 {
 	XrResult ret;
+
+#ifdef XRT_OS_OSX
+	typedef void (*pfn_macos_pump_t)(void);
+	static pfn_macos_pump_t s_pump = NULL;
+	static bool s_looked_up = false;
+	if (!s_looked_up) {
+		s_pump = (pfn_macos_pump_t)dlsym(RTLD_DEFAULT, "comp_window_macos_pump_events");
+		s_looked_up = true;
+	}
+	if (s_pump != NULL) {
+		s_pump();
+	}
+#endif
 
 	// Sessions can be created and destroyed on other threads while we poll.
 	os_mutex_lock(&inst->sessions_mutex);

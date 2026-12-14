@@ -56,6 +56,20 @@ endif()
 if(WIN32)
 	target_sources(comp_main PRIVATE comp_window_mswin.c)
 endif()
+if(APPLE AND VK_USE_PLATFORM_METAL_EXT)
+	target_sources(comp_main PRIVATE comp_window_macos.m)
+	target_compile_options(comp_main PRIVATE -fno-objc-arc)
+	target_link_libraries(
+		comp_main
+		PUBLIC
+			"-framework Cocoa"
+			"-framework Metal"
+			"-framework QuartzCore"
+			"-framework CoreGraphics"
+			"-framework CoreFoundation"
+			"-framework CoreVideo"
+		)
+endif()
 if(VK_USE_PLATFORM_DISPLAY_KHR)
 	target_sources(comp_main PRIVATE comp_window_vk_display.c)
 endif()

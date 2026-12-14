@@ -138,6 +138,24 @@ comp_window_mswin_create(struct comp_compositor *c);
 extern const struct comp_target_factory comp_target_factory_mswin;
 #endif // XRT_OS_WINDOWS
 
+#ifdef VK_USE_PLATFORM_METAL_EXT
+/*!
+ * Create a direct CAMetalLayer rendering target on macOS.
+ *
+ * @ingroup comp_main
+ */
+struct comp_target *
+comp_window_macos_create(struct comp_compositor *c);
+
+/*!
+ * Pump pending AppKit / main CFRunLoop events when called on the macOS main thread.
+ */
+void
+comp_window_macos_pump_events(void);
+
+extern const struct comp_target_factory comp_target_factory_macos;
+#endif // VK_USE_PLATFORM_METAL_EXT
+
 #ifdef __cplusplus
 }
 #endif
