@@ -12,10 +12,15 @@
  */
 
 #include "render/render_interface.h"
+#include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_frame.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_results.h"
+
+#ifdef XRT_BUILD_DRIVER_XREAL_AURA
+#include "xreal_aura/aura_interface.h"
+#endif
 
 #include "os/os_time.h"
 
@@ -168,6 +173,13 @@ struct comp_renderer
 	 * subsequents present waits are redundant and can be skipped.
 	 */
 	bool shared_present_semaphore_wait_once;
+
+#ifdef XRT_BUILD_DRIVER_XREAL_AURA
+	//! Host-coherent per-swapchain-image staging buffers (`1280 x 4` bytes) for XREAL Aura LSR pixel row.
+	struct vk_buffer *aura_lsr_buffers;
+	//! Center `THIRD_EYE` head pose used when compositing the current frame.
+	struct xrt_pose last_head_pose_scanout_begin;
+#endif
 
 	//! @}
 };
@@ -359,6 +371,10 @@ calc_pose_data(struct comp_renderer *r,
 		return;
 	}
 
+#ifdef XRT_BUILD_DRIVER_XREAL_AURA
+	r->last_head_pose_scanout_begin = head_relation[0].pose;
+#endif
+
 	// Pose at end of scanout
 	if (scanout_time_ns != 0) {
 		xret = xrt_device_get_view_poses( //
@@ -502,12 +518,60 @@ renderer_create_renderings_and_fences(struct comp_renderer *r)
 		snprintf(buf, ARRAY_SIZE(buf), "Comp Renderer %u", i);
 		VK_NAME_FENCE(vk, r->fences[i], buf);
 	}
+
+#ifdef XRT_BUILD_DRIVER_XREAL_AURA
+	if (xreal_aura_is_aura_hmd(r->c->xdev)) {
+		r->aura_lsr_buffers = U_TYPED_ARRAY_CALLOC(struct vk_buffer, r->buffer_count);
+		const uint32_t lsr_stride =
+		    (r->c->target != NULL && r->c->target->width > XREAL_AURA_LSR_PIXEL_WIDTH)
+		        ? r->c->target->width
+		        : (uint32_t)XREAL_AURA_LSR_PIXEL_WIDTH;
+		const uint32_t lsr_rows = 2u; // X1 Flinger crops y=0..1 (3840x1198 active); keep y=1 & x>=1280 black!
+		const VkDeviceSize buf_bytes = (VkDeviceSize)lsr_stride * lsr_rows * sizeof(uint32_t);
+		for (uint32_t i = 0; i < r->buffer_count; i++) {
+			bool ok = vk_buffer_init(vk, buf_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+			                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			                         &r->aura_lsr_buffers[i].handle, &r->aura_lsr_buffers[i].memory);
+			if (ok) {
+				r->aura_lsr_buffers[i].size = (uint32_t)buf_bytes;
+				VkResult mret = vk->vkMapMemory(vk->device, r->aura_lsr_buffers[i].memory, 0,
+				                                buf_bytes, 0, &r->aura_lsr_buffers[i].data);
+				if (mret != VK_SUCCESS) {
+					COMP_ERROR(r->c, "vkMapMemory(aura_lsr_buffers): %s", vk_str_result(mret));
+					r->aura_lsr_buffers[i].data = NULL;
+				} else {
+					uint32_t *px = (uint32_t *)r->aura_lsr_buffers[i].data;
+					const size_t total_px = (size_t)lsr_stride * lsr_rows;
+					for (size_t p = 0; p < total_px; p++) {
+						px[p] = 0xFF000000u;
+					}
+				}
+			} else {
+				COMP_ERROR(r->c, "vk_buffer_init(aura_lsr_buffers) failed");
+			}
+		}
+	}
+#endif
 }
 
 static void
 renderer_close_renderings_and_fences(struct comp_renderer *r)
 {
 	struct vk_bundle *vk = &r->c->base.vk;
+#ifdef XRT_BUILD_DRIVER_XREAL_AURA
+	if (r->buffer_count > 0 && r->aura_lsr_buffers != NULL) {
+		for (uint32_t i = 0; i < r->buffer_count; i++) {
+			if (r->aura_lsr_buffers[i].data != NULL && r->aura_lsr_buffers[i].memory != VK_NULL_HANDLE) {
+				vk->vkUnmapMemory(vk->device, r->aura_lsr_buffers[i].memory);
+				r->aura_lsr_buffers[i].data = NULL;
+			}
+			vk_buffer_destroy(&r->aura_lsr_buffers[i], vk);
+		}
+		free(r->aura_lsr_buffers);
+		r->aura_lsr_buffers = NULL;
+	}
+#endif
 	// Renderings
 	if (r->buffer_count > 0 && r->rtr_array != NULL) {
 		for (uint32_t i = 0; i < r->buffer_count; i++) {
@@ -587,6 +651,12 @@ renderer_ensure_images_and_renderings(struct comp_renderer *r, bool force_recrea
 	if (c->peek) {
 		image_usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 	}
+
+#ifdef XRT_BUILD_DRIVER_XREAL_AURA
+	if (xreal_aura_is_aura_hmd(c->xdev)) {
+		image_usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	}
+#endif
 
 	struct comp_target_create_images_info info = {
 	    .extent =
@@ -929,6 +999,102 @@ renderer_fini(struct comp_renderer *r)
 }
 
 
+#ifdef XRT_BUILD_DRIVER_XREAL_AURA
+static void
+renderer_record_aura_lsr_row(struct comp_renderer *r,
+                             VkCommandBuffer cmd,
+                             VkPipelineStageFlags src_stage_mask,
+                             VkAccessFlags src_access_mask,
+                             const struct chl_frame_state *frame_state,
+                             const struct xrt_fov fovs[XRT_MAX_VIEWS])
+{
+	if (!xreal_aura_is_aura_hmd(r->c->xdev) || r->aura_lsr_buffers == NULL || r->acquired_buffer < 0) {
+		return;
+	}
+	if (r->c->target->width < XREAL_AURA_LSR_PIXEL_WIDTH || r->c->target->height < 1) {
+		return;
+	}
+	struct vk_buffer *lsr_buf = &r->aura_lsr_buffers[r->acquired_buffer];
+	if (lsr_buf->handle == VK_NULL_HANDLE || lsr_buf->data == NULL) {
+		return;
+	}
+
+	// When host timewarp is off (the default for AURA_HW_LSR=1) and either fast_path or compute
+	// layer composition is active, `do_cs_projection_layer` / `crg_distortion_fast_path` leaves the
+	// eye buffer at the exact pose the app rendered (`layers[i].proj.v[0].pose`).
+	struct xrt_pose render_pose = r->last_head_pose_scanout_begin;
+	const struct comp_compositor *c = r->c;
+	if (frame_state != NULL && !frame_state->data.do_timewarp &&
+	    (frame_state->data.fast_path || r->settings->use_compute)) {
+		for (uint32_t i = 0; i < c->base.layer_accum.layer_count; i++) {
+			const struct xrt_layer_data *ld = &c->base.layer_accum.layers[i].data;
+			if (ld->type == XRT_LAYER_PROJECTION) {
+				render_pose.orientation = ld->proj.v[0].pose.orientation;
+				render_pose.position = (struct xrt_vec3)XRT_VEC3_ZERO;
+				break;
+			}
+			if (ld->type == XRT_LAYER_PROJECTION_DEPTH) {
+				render_pose.orientation = ld->depth.v[0].pose.orientation;
+				render_pose.position = (struct xrt_vec3)XRT_VEC3_ZERO;
+				break;
+			}
+		}
+	}
+
+	if (!xreal_aura_hmd_encode_lsr_pixels(r->c->xdev, &render_pose, fovs,
+	                                      r->c->frame.rendering.predicted_display_time_ns,
+	                                      (uint32_t *)lsr_buf->data)) {
+		return;
+	}
+
+	struct vk_bundle *vk = &r->c->base.vk;
+	VkImage target_image = r->c->target->images[r->acquired_buffer].handle;
+	VkImageLayout final_layout = r->c->target->final_layout;
+	VkImageSubresourceRange subresource_range = {
+	    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+	    .baseMipLevel = 0,
+	    .levelCount = 1,
+	    .baseArrayLayer = 0,
+	    .layerCount = 1,
+	};
+
+	vk_cmd_image_barrier_locked(vk, cmd, target_image, src_access_mask, VK_ACCESS_TRANSFER_WRITE_BIT,
+	                            final_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, src_stage_mask,
+	                            VK_PIPELINE_STAGE_TRANSFER_BIT, subresource_range);
+
+	const uint32_t lsr_total_px = lsr_buf->size / (uint32_t)sizeof(uint32_t);
+	const uint32_t lsr_stride = (lsr_total_px >= (uint32_t)XREAL_AURA_LSR_PIXEL_WIDTH * 2u)
+	                                ? (lsr_total_px / 2u)
+	                                : (uint32_t)XREAL_AURA_LSR_PIXEL_WIDTH;
+	const uint32_t copy_w =
+	    (r->c->target->width < lsr_stride) ? r->c->target->width : lsr_stride;
+	const uint32_t copy_h =
+	    (lsr_total_px >= lsr_stride * 2u && r->c->target->height >= 2u) ? 2u : 1u;
+
+	VkBufferImageCopy copy_region = {
+	    .bufferOffset = 0,
+	    .bufferRowLength = lsr_stride,
+	    .bufferImageHeight = copy_h,
+	    .imageSubresource =
+	        {
+	            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+	            .mipLevel = 0,
+	            .baseArrayLayer = 0,
+	            .layerCount = 1,
+	        },
+	    .imageOffset = {0, 0, 0},
+	    .imageExtent = {copy_w, copy_h, 1},
+	};
+	vk->vkCmdCopyBufferToImage(cmd, lsr_buf->handle, target_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+	                           &copy_region);
+
+	vk_cmd_image_barrier_locked(vk, cmd, target_image, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+	                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, final_layout,
+	                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+	                            subresource_range);
+}
+#endif
+
 /*
  *
  * Graphics
@@ -979,22 +1145,39 @@ dispatch_graphics(struct comp_renderer *r,
 	    eye_poses,                 //
 	    render->r->view_count);    //
 
-	// Does everything.
-	chl_frame_state_gfx_default_pipeline( //
-	    frame_state,                      //
-	    render,                           //
-	    layers,                           //
-	    layer_count,                      //
-	    world_poses_scanout_begin,        //
-	    world_poses_scanout_end,          //
-	    eye_poses,                        //
-	    fovs,                             //
-	    rtr,                              //
-	    viewport_datas,                   //
-	    vertex_rots);                     //
+	chl_frame_state_gfx_set_views( //
+	    frame_state,               //
+	    world_poses_scanout_begin, //
+	    world_poses_scanout_end,   //
+	    eye_poses,                 //
+	    fovs,                      //
+	    layer_count);              //
+
+	chl_frame_state_gfx_set_target( //
+	    frame_state,                //
+	    rtr,                        //
+	    viewport_datas,             //
+	    viewport_datas,             //
+	    vertex_rots);               //
+
+	render_gfx_begin(render);
+
+	comp_render_gfx_dispatch( //
+	    render,               //
+	    layers,               //
+	    layer_count,          //
+	    &frame_state->data);  //
+
+#ifdef XRT_BUILD_DRIVER_XREAL_AURA
+	renderer_record_aura_lsr_row(r, render->r->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+	                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, frame_state, fovs);
+#endif
+
+	render_gfx_end(render);
 
 	// Everything is ready, submit to the queue.
-	ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+	ret = renderer_submit_queue(r, render->r->cmd,
+	                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
 	VK_CHK_AND_RET(ret, "renderer_submit_queue");
 
 	return ret;
@@ -1049,23 +1232,39 @@ dispatch_compute(struct comp_renderer *r,
 	struct render_viewport_data target_viewport_datas[XRT_MAX_VIEWS];
 	calc_viewport_data(r, target_viewport_datas, render->r->view_count);
 
-	// Does everything.
-	chl_frame_state_cs_default_pipeline( //
-	    frame_state,                     //
-	    render,                          //
-	    layers,                          //
-	    layer_count,                     //
-	    world_poses_scanout_begin,       //
-	    world_poses_scanout_end,         //
-	    eye_poses,                       //
-	    fovs,                            //
-	    target_image,                    //
-	    target_storage_view,             //
-	    target_final_layout,             //
-	    target_viewport_datas);          //
+	chl_frame_state_cs_set_views(  //
+	    frame_state,               //
+	    world_poses_scanout_begin, //
+	    world_poses_scanout_end,   //
+	    eye_poses,                 //
+	    fovs,                      //
+	    layer_count);              //
+
+	chl_frame_state_cs_set_target( //
+	    frame_state,               //
+	    target_image,              //
+	    target_storage_view,       //
+	    target_final_layout,       //
+	    target_viewport_datas);    //
+
+	render_compute_begin(render);
+
+	comp_render_cs_dispatch( //
+	    render,              //
+	    layers,              //
+	    layer_count,         //
+	    &frame_state->data); //
+
+#ifdef XRT_BUILD_DRIVER_XREAL_AURA
+	renderer_record_aura_lsr_row(r, render->r->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	                             VK_ACCESS_SHADER_WRITE_BIT, frame_state, fovs);
+#endif
+
+	render_compute_end(render);
 
 	// Everything is ready, submit to the queue.
-	ret = renderer_submit_queue(r, render->r->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	ret = renderer_submit_queue(r, render->r->cmd,
+	                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
 	VK_CHK_AND_RET(ret, "renderer_submit_queue");
 
 	return ret;
@@ -1125,6 +1324,13 @@ comp_renderer_draw(struct comp_renderer *r)
 
 	bool fast_path = c->base.frame_params.one_projection_layer_fast_path;
 	bool do_timewarp = !c->debug.atw_off;
+#ifdef XRT_BUILD_DRIVER_XREAL_AURA
+	// When offloading 600 Hz sub-frame 3DoF ATW + GDC distortion to the glasses' X1 ASIC,
+	// do not pre-warp on the host GPU (prevents double-timewarp across the frame!).
+	if (xreal_aura_hmd_uses_hw_lsr(c->xdev)) {
+		do_timewarp = false;
+	}
+#endif
 
 	// Consistency check.
 	assert(!fast_path || c->base.layer_accum.layer_count >= 1);

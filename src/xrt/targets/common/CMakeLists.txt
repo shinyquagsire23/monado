@@ -79,6 +79,11 @@ if(XRT_BUILD_DRIVER_QWERTY)
 	target_link_libraries(target_lists PRIVATE drv_qwerty)
 endif()
 
+if(XRT_BUILD_DRIVER_XREAL_AURA)
+	target_sources(target_lists PRIVATE target_builder_xreal_aura.c)
+	target_link_libraries(target_lists PRIVATE drv_xreal_aura)
+endif()
+
 if(XRT_BUILD_DRIVER_XREAL_AIR)
 	target_sources(target_lists PRIVATE target_builder_xreal_air.c)
 	target_link_libraries(target_lists PRIVATE drv_xreal_air)
@@ -227,6 +232,10 @@ endif()
 
 if(XRT_BUILD_DRIVER_WMR)
 	target_link_libraries(target_lists PRIVATE drv_wmr)
+endif()
+
+if(XRT_BUILD_DRIVER_XREAL_AURA)
+	target_link_libraries(target_lists PRIVATE drv_xreal_aura)
 endif()
 
 if(XRT_BUILD_DRIVER_XREAL_AIR)

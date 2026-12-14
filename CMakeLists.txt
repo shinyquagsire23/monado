@@ -123,6 +123,7 @@ if(NOT OpenCV_FOUND)
 endif()
 
 find_package(Libusb1 MODULE)
+find_package(OpenSSL)
 find_package(JPEG MODULE)
 find_package(realsense2 CONFIG)
 find_package(rerun_sdk CONFIG)
@@ -391,6 +392,7 @@ option_with_deps(XRT_BUILD_DRIVER_VF "Build video frame driver (for video file s
 option_with_deps(XRT_BUILD_DRIVER_VIVE "Enable driver for HTC Vive, Vive Pro, Valve Index, and their controllers" DEPENDS ZLIB_FOUND XRT_HAVE_LINUX XRT_MODULE_AUX_VIVE)
 option_with_deps(XRT_BUILD_DRIVER_WMR "Enable Windows Mixed Reality driver" DEPENDS XRT_HAVE_LINUX)
 option_with_deps(XRT_BUILD_DRIVER_XREAL_AIR "Enable Xreal Air HMD driver" DEPENDS XRT_HAVE_HIDAPI)
+option_with_deps(XRT_BUILD_DRIVER_XREAL_AURA "Enable XREAL Aura (Android XR / Halo) HMD driver" DEPENDS APPLE XRT_HAVE_LIBUSB OPENSSL_FOUND)
 option_with_deps(XRT_BUILD_DRIVER_SIMULAVR "Enable simula driver" DEPENDS XRT_HAVE_REALSENSE)
 option_with_deps(XRT_BUILD_DRIVER_SOLARXR "Enable SolarXR driver" DEPENDS XRT_HAVE_LINUX XRT_MODULE_IPC)
 option_with_deps(XRT_BUILD_DRIVER_PIMAX_P2 "Enable Pimax P2 driver" DEPENDS XRT_BUILD_DRIVER_STEAMVR_LIGHTHOUSE XRT_HAVE_HIDAPI)
@@ -516,6 +518,7 @@ list(
 	"SIMULAVR"
 	"TWRAP"
 	"XREAL_AIR"
+	"XREAL_AURA"
 	"STEAMVR_LIGHTHOUSE"
 	"SOLARXR"
 	"PIMAX_P2"

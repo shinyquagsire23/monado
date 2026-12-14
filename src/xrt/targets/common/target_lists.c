@@ -93,6 +93,10 @@
 #include "wmr/wmr_common.h"
 #endif
 
+#ifdef XRT_BUILD_DRIVER_XREAL_AURA
+#include "xreal_aura/aura_interface.h"
+#endif
+
 #ifdef XRT_BUILD_DRIVER_XREAL_AIR
 #include "xreal_air/xreal_air_interface.h"
 #endif
@@ -159,6 +163,10 @@ xrt_builder_create_func_t target_builder_list[] = {
 #ifdef T_BUILDER_WMR
     t_builder_wmr_create,
 #endif // T_BUILDER_WMR
+
+#ifdef XRT_BUILD_DRIVER_XREAL_AURA
+    xreal_aura_builder_create,
+#endif // XRT_BUILD_DRIVER_XREAL_AURA
 
 #ifdef XRT_BUILD_DRIVER_XREAL_AIR
     xreal_air_builder_create,

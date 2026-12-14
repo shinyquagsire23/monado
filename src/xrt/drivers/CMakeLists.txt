@@ -147,6 +147,63 @@ if(XRT_BUILD_DRIVER_XREAL_AIR)
 	list(APPEND ENABLED_HEADSET_DRIVERS xreal_air)
 endif()
 
+if(XRT_BUILD_DRIVER_XREAL_AURA)
+	if(NOT APPLE)
+		message(FATAL_ERROR "XRT_BUILD_DRIVER_XREAL_AURA currently only supports macOS (USB-C PD Halo VDM mode-switch required)")
+	endif()
+	set(XREAL_AURA_SOURCES
+	    xreal_aura/aura_interface.h
+	    xreal_aura/aura_internal.h
+	    xreal_aura/aura_shared.c
+	    xreal_aura/aura_usb.c
+	    xreal_aura/aura_grpc.cpp
+	    xreal_aura/aura_hmd.c
+	    xreal_aura/aura_controller.c
+	    )
+	if(APPLE)
+		list(APPEND XREAL_AURA_SOURCES xreal_aura/aura_buttons_macos.m)
+		set_source_files_properties(
+			xreal_aura/aura_buttons_macos.m PROPERTIES COMPILE_OPTIONS "-fno-objc-arc"
+			)
+	endif()
+	add_library(drv_xreal_aura STATIC ${XREAL_AURA_SOURCES})
+	target_link_libraries(
+		drv_xreal_aura
+		PRIVATE
+			xrt-interfaces
+			aux_os
+			aux_util
+			aux_math
+			OpenSSL::SSL
+			OpenSSL::Crypto
+			${LIBUSB1_LIBRARIES}
+		)
+	target_include_directories(drv_xreal_aura PUBLIC ${LIBUSB1_INCLUDE_DIRS})
+	if(APPLE)
+		target_link_libraries(
+			drv_xreal_aura
+			PRIVATE
+				"-framework IOKit"
+				"-framework CoreFoundation"
+				"-framework CoreGraphics"
+				"-framework Cocoa"
+				"-framework QuartzCore"
+			)
+
+		add_executable(
+			aura_knock
+			xreal_aura/knock/aura_knock.cpp
+			xreal_aura/knock/AppleHPMLib.h
+			xreal_aura/knock/ssops.h
+			)
+		add_sanitizers(aura_knock)
+		target_include_directories(aura_knock PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/xreal_aura/knock)
+		target_link_libraries(aura_knock PRIVATE "-framework CoreFoundation" "-framework IOKit")
+		install(TARGETS aura_knock RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+	endif()
+	list(APPEND ENABLED_HEADSET_DRIVERS xreal_aura)
+endif()
+
 if(XRT_BUILD_DRIVER_UVC)
 	add_library(drv_uvc STATIC uvc/uvc_interface.h uvc/uvc_driver.c uvc/uvc_internal.h)
 	target_link_libraries(drv_uvc PRIVATE xrt-interfaces aux_os aux_util ${LIBUSB1_LIBRARIES})

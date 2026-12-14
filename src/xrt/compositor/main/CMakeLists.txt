@@ -134,3 +134,7 @@ if(ANDROID)
 endif()
 
 target_link_libraries(comp_main PRIVATE comp_multi)
+
+if(XRT_BUILD_DRIVER_XREAL_AURA)
+	target_link_libraries(comp_main PRIVATE drv_includes drv_xreal_aura)
+endif()
