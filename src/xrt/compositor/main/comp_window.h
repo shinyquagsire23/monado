@@ -153,6 +153,13 @@ comp_window_macos_create(struct comp_compositor *c);
 void
 comp_window_macos_pump_events(void);
 
+/*!
+ * Emergency safety teardown: release any captured displays, hide/close Monado
+ * windows, and restore macOS menu bar / dock presentation options.
+ */
+void
+comp_window_macos_emergency_teardown(void);
+
 extern const struct comp_target_factory comp_target_factory_macos;
 #endif // VK_USE_PLATFORM_METAL_EXT
 

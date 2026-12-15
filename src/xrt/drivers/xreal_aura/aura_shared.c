@@ -732,12 +732,21 @@ aura_shared_push_imu_sample(struct aura_shared_state *st,
 		U_LOG_IFL_I(st->log_level, "XREAL Aura: glasses worn & settled -> auto-recentered 3DoF forward yaw");
 	}
 
-	// 5. Check if Home button has been held >= 600 ms to trigger 3DoF yaw recenter.
-	if (st->buttons[AURA_BTN_HOME] && !st->home_recenter_latch && st->home_press_start_ns > 0 &&
-	    now_host_ns >= st->home_press_start_ns + AURA_HOME_RECENTER_HOLD_NS) {
-		st->yaw_offset = compute_inverse_yaw(&st->fusion.rot);
-		st->home_recenter_latch = true;
-		U_LOG_IFL_I(st->log_level, "XREAL Aura: Home held 600ms -> recentered 3DoF forward yaw");
+	// 5. Check if Home button has been held >= 600 ms to trigger 3DoF yaw recenter,
+	//    or >= 10 s to trigger emergency Monado window teardown & host app exit.
+	bool trigger_emergency_exit = false;
+	if (st->buttons[AURA_BTN_HOME] && st->home_press_start_ns > 0) {
+		if (!st->home_recenter_latch &&
+		    now_host_ns >= st->home_press_start_ns + AURA_HOME_RECENTER_HOLD_NS) {
+			st->yaw_offset = compute_inverse_yaw(&st->fusion.rot);
+			st->home_recenter_latch = true;
+			U_LOG_IFL_I(st->log_level, "XREAL Aura: Home held 600ms -> recentered 3DoF forward yaw");
+		}
+		if (!st->home_emergency_exit_latch &&
+		    now_host_ns >= st->home_press_start_ns + AURA_HOME_EMERGENCY_EXIT_HOLD_NS) {
+			st->home_emergency_exit_latch = true;
+			trigger_emergency_exit = true;
+		}
 	}
 
 	struct xrt_quat oriented = XRT_QUAT_IDENTITY;
@@ -763,6 +772,14 @@ aura_shared_push_imu_sample(struct aura_shared_state *st,
 	math_quat_rotate_derivative(&oriented, &st->smoothed_gyro_rad_s, &rel.angular_velocity);
 
 	os_mutex_unlock(&st->mutex);
+
+#if defined(XRT_OS_OSX)
+	if (trigger_emergency_exit) {
+		aura_emergency_teardown_and_exit_macos(st, "imu-loop");
+	}
+#else
+	(void)trigger_emergency_exit;
+#endif
 
 	m_relation_history_push(st->relation_hist, &rel, host_ts_ns);
 }
@@ -1003,18 +1020,29 @@ aura_shared_set_button(struct aura_shared_state *st,
 	st->buttons[btn] = pressed;
 	st->button_timestamps_ns[btn] = now_ns;
 
+	bool trigger_emergency_exit = false;
 	if (btn == AURA_BTN_HOME) {
 		if (pressed && !prev) {
 			st->home_press_start_ns = now_ns;
 			st->home_recenter_latch = false;
+			st->home_emergency_exit_latch = false;
+		} else if (pressed && prev && !st->home_emergency_exit_latch && st->home_press_start_ns > 0 &&
+		           now_ns >= st->home_press_start_ns + AURA_HOME_EMERGENCY_EXIT_HOLD_NS) {
+			st->home_emergency_exit_latch = true;
+			trigger_emergency_exit = true;
 		} else if (!pressed) {
-			if (prev && !st->home_recenter_latch && st->home_press_start_ns > 0 &&
-			    now_ns >= st->home_press_start_ns + AURA_HOME_RECENTER_HOLD_NS) {
+			if (prev && !st->home_emergency_exit_latch && st->home_press_start_ns > 0 &&
+			    now_ns >= st->home_press_start_ns + AURA_HOME_EMERGENCY_EXIT_HOLD_NS) {
+				st->home_emergency_exit_latch = true;
+				trigger_emergency_exit = true;
+			} else if (prev && !st->home_recenter_latch && st->home_press_start_ns > 0 &&
+			           now_ns >= st->home_press_start_ns + AURA_HOME_RECENTER_HOLD_NS) {
 				st->yaw_offset = compute_inverse_yaw(&st->fusion.rot);
 				U_LOG_IFL_I(st->log_level, "XREAL Aura: Home long-press -> recentered 3DoF yaw");
 			}
 			st->home_press_start_ns = 0;
 			st->home_recenter_latch = false;
+			st->home_emergency_exit_latch = false;
 		}
 	}
 
@@ -1042,6 +1070,13 @@ aura_shared_set_button(struct aura_shared_state *st,
 	if (notify_grpc && grpc != NULL) {
 		aura_grpc_client_notify(grpc);
 	}
+#if defined(XRT_OS_OSX)
+	if (trigger_emergency_exit) {
+		aura_emergency_teardown_and_exit_macos(st, source_tag);
+	}
+#else
+	(void)trigger_emergency_exit;
+#endif
 }
 
 void

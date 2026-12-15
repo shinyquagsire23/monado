@@ -48,6 +48,9 @@ extern "C" {
 //! Hold duration (`600 ms`) on the Home temple button to recenter 3DoF yaw.
 #define AURA_HOME_RECENTER_HOLD_NS (UINT64_C(600) * UINT64_C(1000000))
 
+//! Hold duration (`10 s`) on the Home temple button to tear down Monado windows and exit the host app.
+#define AURA_HOME_EMERGENCY_EXIT_HOLD_NS (UINT64_C(10) * UINT64_C(1000000000))
+
 enum aura_button_id
 {
 	AURA_BTN_HOME = 0,
@@ -119,6 +122,7 @@ struct aura_shared_state
 	uint64_t button_timestamps_ns[AURA_BTN_COUNT];
 	uint64_t home_press_start_ns;
 	bool home_recenter_latch;
+	bool home_emergency_exit_latch;
 	bool hw_button_control;
 
 	//! Wear sensor & strict OLED burn-in protection state.
@@ -286,6 +290,9 @@ aura_display_shield_is_covering_macos(struct aura_display_shield *shield);
 
 void
 aura_display_shield_stop_macos(struct aura_display_shield *shield);
+
+void
+aura_emergency_teardown_and_exit_macos(struct aura_shared_state *st, const char *source_tag);
 #elif defined(XRT_OS_LINUX) || defined(XRT_OS_WINDOWS)
 /*
  * Platform extension points for future Linux/Windows ports once USB-C PD

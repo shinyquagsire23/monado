@@ -21,6 +21,7 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <pthread.h>
 #include <pthread/qos.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -138,6 +139,9 @@ struct comp_window_macos
 	float current_refresh_hz;
 	uint32_t flush_count;
 };
+
+static pthread_mutex_t s_active_macos_win_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct comp_window_macos *s_active_macos_win = NULL;
 
 static inline struct vk_bundle *
 get_vk(struct comp_window_macos *w)
@@ -580,6 +584,19 @@ comp_window_macos_init(struct comp_target *ct)
 	}
 
 	if (!w->is_windowed) {
+		if (CGDisplayIsInMirrorSet(w->display_id) != 0 &&
+		    CGDisplayMirrorsDisplay(w->display_id) != kCGNullDirectDisplay) {
+			CGDisplayConfigRef mirror_cfg = NULL;
+			if (CGBeginDisplayConfiguration(&mirror_cfg) == kCGErrorSuccess) {
+				if (CGConfigureDisplayMirrorOfDisplay(mirror_cfg, w->display_id, kCGNullDirectDisplay) ==
+				    kCGErrorSuccess) {
+					CGCompleteDisplayConfiguration(mirror_cfg, kCGConfigureForSession);
+					COMP_INFO(c, "Un-mirrored HMD display 0x%x from primary screen", w->display_id);
+				} else {
+					CGCancelDisplayConfiguration(mirror_cfg);
+				}
+			}
+		}
 		w->original_mode = CGDisplayCopyDisplayMode(w->display_id);
 		float desired_hz = (float)debug_get_num_option_aura_refresh_hz();
 		if (desired_hz < 30.0f || desired_hz > 120.0f) {
@@ -849,6 +866,62 @@ comp_window_macos_pump_events(void)
 	}
 }
 
+__attribute__((visibility("default"))) void
+comp_window_macos_emergency_teardown(void)
+{
+	NSWindow *stolen_win = nil;
+	CGDirectDisplayID captured_did = kCGNullDirectDisplay;
+
+	pthread_mutex_lock(&s_active_macos_win_mu);
+	struct comp_window_macos *w = s_active_macos_win;
+	if (w != NULL) {
+		stop_macos_display_link(w);
+		stolen_win = w->window;
+		w->window = nil;
+		if (w->display_captured && w->display_id != kCGNullDirectDisplay) {
+			captured_did = w->display_id;
+			w->display_captured = false;
+		}
+	}
+	pthread_mutex_unlock(&s_active_macos_win_mu);
+
+	if (captured_did != kCGNullDirectDisplay) {
+		(void)CGDisplayRelease(captured_did);
+	}
+	(void)CGReleaseAllDisplays();
+
+	void (^teardown_ui)(void) = ^{
+		@autoreleasepool {
+			if (stolen_win != nil) {
+				[stolen_win orderOut:nil];
+				[stolen_win close];
+				[stolen_win release];
+			}
+			if (NSApp != nil) {
+				NSArray<NSWindow *> *wins = [[NSApp windows] copy];
+				for (NSWindow *win in wins) {
+					[win orderOut:nil];
+				}
+				[wins release];
+				[NSApp setPresentationOptions:NSApplicationPresentationDefault];
+			}
+			[CATransaction flush];
+		}
+	};
+
+	if ([NSThread isMainThread]) {
+		teardown_ui();
+	} else {
+		dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			teardown_ui();
+			dispatch_semaphore_signal(sem);
+		});
+		(void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC));
+		dispatch_release(sem);
+	}
+}
+
 static void
 comp_window_macos_flush(struct comp_target *ct)
 {
@@ -945,15 +1018,23 @@ comp_window_macos_destroy(struct comp_target *ct)
 {
 	struct comp_window_macos *w = (struct comp_window_macos *)ct;
 
+	pthread_mutex_lock(&s_active_macos_win_mu);
+	if (s_active_macos_win == w) {
+		s_active_macos_win = NULL;
+	}
+	pthread_mutex_unlock(&s_active_macos_win_mu);
+
 	stop_macos_display_link(w);
 
 	comp_target_swapchain_cleanup(&w->base);
 
+	pthread_mutex_lock(&s_active_macos_win_mu);
 	NSWindow *win = w->window;
+	w->window = nil;
+	pthread_mutex_unlock(&s_active_macos_win_mu);
 	MonadoMetalView *view = w->view;
 	CAMetalLayer *layer = w->metal_layer;
 	id<NSObject> activity = w->app_nap_activity;
-	w->window = nil;
 	w->view = nil;
 	w->metal_layer = nil;
 	w->app_nap_activity = nil;
@@ -1035,6 +1116,10 @@ comp_window_macos_create(struct comp_compositor *c)
 	w->base.base.get_current_refresh_rate = comp_window_macos_get_current_refresh_rate;
 	w->base.base.request_refresh_rate = comp_window_macos_request_refresh_rate;
 	w->base.base.c = c;
+
+	pthread_mutex_lock(&s_active_macos_win_mu);
+	s_active_macos_win = w;
+	pthread_mutex_unlock(&s_active_macos_win_mu);
 
 	return &w->base.base;
 }

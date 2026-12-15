@@ -20,7 +20,10 @@
 #import <IOKit/hid/IOHIDKeys.h>
 #import <IOKit/hid/IOHIDManager.h>
 
+#include <dlfcn.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -353,6 +356,49 @@ find_active_xreal_display_id(void)
 	return kCGNullDirectDisplay;
 }
 
+static void
+unmirror_xreal_display_if_needed(CGDirectDisplayID did, enum u_logging_level log_level)
+{
+	if (did == kCGNullDirectDisplay || CGDisplayIsBuiltin(did) != 0) {
+		return;
+	}
+	if (CGDisplayIsInMirrorSet(did) != 0 && CGDisplayMirrorsDisplay(did) != kCGNullDirectDisplay) {
+		CGDisplayConfigRef cfg = NULL;
+		if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+			if (CGConfigureDisplayMirrorOfDisplay(cfg, did, kCGNullDirectDisplay) == kCGErrorSuccess) {
+				if (CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) == kCGErrorSuccess) {
+					U_LOG_IFL_I(log_level,
+					            "XREAL Aura: un-mirrored display 0x%x so shield never covers primary screen",
+					            did);
+				}
+			} else {
+				CGCancelDisplayConfiguration(cfg);
+			}
+		}
+	}
+}
+
+static bool
+display_overlaps_primary_screen(CGDirectDisplayID did)
+{
+	if (did == kCGNullDirectDisplay) {
+		return false;
+	}
+	CGDirectDisplayID main_id = CGMainDisplayID();
+	if (did == main_id || CGDisplayIsMain(did) != 0 || CGDisplayIsBuiltin(did) != 0) {
+		return true;
+	}
+	if (CGDisplayMirrorsDisplay(did) != kCGNullDirectDisplay) {
+		return true;
+	}
+	CGRect main_bounds = CGRectInset(CGDisplayBounds(main_id), 4.0, 4.0);
+	CGRect target_bounds = CGDisplayBounds(did);
+	if (!CGRectIsEmpty(main_bounds) && CGRectIntersectsRect(main_bounds, target_bounds)) {
+		return true;
+	}
+	return false;
+}
+
 static bool
 ensure_native_1to1_display_mode(CGDirectDisplayID did, enum u_logging_level log_level)
 {
@@ -443,11 +489,18 @@ pump_black_shield_window_on_main(struct aura_display_shield *sh)
 		}
 
 		CGDirectDisplayID target = find_active_xreal_display_id();
-		if (target == kCGNullDirectDisplay) {
+		if (target != kCGNullDirectDisplay) {
+			unmirror_xreal_display_if_needed(target, sh->st->log_level);
+		}
+		if (target == kCGNullDirectDisplay || display_overlaps_primary_screen(target)) {
 			if (sh->black_window != nil) {
 				[sh->black_window orderOut:nil];
 			}
 			sh->last_win_rect = NSZeroRect;
+			if (sh->menu_bar_hidden) {
+				[app setPresentationOptions:NSApplicationPresentationDefault];
+				sh->menu_bar_hidden = false;
+			}
 			return;
 		}
 
@@ -554,11 +607,119 @@ aura_display_shield_is_covering_macos(struct aura_display_shield *shield)
 }
 
 static void *
+aura_emergency_exit_killer_thread(void *arg)
+{
+	(void)arg;
+	// Ask the host application (e.g. vphone-vm or OpenXR test harness) to shut down cleanly via SIGINT
+	// now that all shielding / direct-HMD windows have already been ordered out and displays released.
+	(void)kill(getpid(), SIGINT);
+
+	// Hard safety backstop: if the host process has not terminated within 4 seconds (e.g. wedged main thread),
+	// release all CoreGraphics displays again and exit unconditionally.
+	usleep(4000000);
+	(void)CGReleaseAllDisplays();
+	_exit(1);
+	return NULL;
+}
+
+void
+aura_emergency_teardown_and_exit_macos(struct aura_shared_state *st, const char *source_tag)
+{
+	static _Atomic(bool) s_emergency_triggered = false;
+	if (atomic_exchange_explicit(&s_emergency_triggered, true, memory_order_acq_rel)) {
+		return;
+	}
+
+	U_LOG_E("XREAL Aura: Home held >= 10s (%s) -> tearing down Monado windows and terminating host app!",
+	        source_tag != NULL ? source_tag : "emergency");
+
+	struct aura_display_shield *sh = (st != NULL) ? st->display_shield : NULL;
+	if (sh != NULL) {
+		pthread_mutex_lock(&sh->mu);
+		sh->stop_requested = true;
+		CGDirectDisplayID cap = sh->captured_id;
+		sh->captured_id = kCGNullDirectDisplay;
+		pthread_mutex_unlock(&sh->mu);
+		if (cap != kCGNullDirectDisplay) {
+			(void)CGDisplayRelease(cap);
+		}
+	}
+
+	(void)CGReleaseAllDisplays();
+
+	typedef void (*pfn_comp_emergency_teardown_t)(void);
+	pfn_comp_emergency_teardown_t comp_teardown =
+	    (pfn_comp_emergency_teardown_t)dlsym(RTLD_DEFAULT, "comp_window_macos_emergency_teardown");
+	if (comp_teardown != NULL) {
+		comp_teardown();
+	}
+
+	void (^shield_cleanup)(void) = ^{
+		@autoreleasepool {
+			if (sh != NULL && sh->black_window != nil) {
+				[sh->black_window orderOut:nil];
+				[sh->black_window close];
+				[sh->black_window release];
+				sh->black_window = nil;
+			}
+			if (NSApp != nil) {
+				NSArray<NSWindow *> *wins = [[NSApp windows] copy];
+				for (NSWindow *win in wins) {
+					[win orderOut:nil];
+				}
+				[wins release];
+				[NSApp setPresentationOptions:NSApplicationPresentationDefault];
+			}
+			[CATransaction flush];
+		}
+	};
+	if ([NSThread isMainThread]) {
+		shield_cleanup();
+	} else {
+		dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			shield_cleanup();
+			dispatch_semaphore_signal(sem);
+		});
+		(void)dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC));
+		dispatch_release(sem);
+	}
+
+	pthread_t killer_tid;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&killer_tid, &attr, aura_emergency_exit_killer_thread, NULL) != 0) {
+		pthread_attr_destroy(&attr);
+		(void)CGReleaseAllDisplays();
+		_exit(1);
+	}
+	pthread_attr_destroy(&attr);
+}
+
+static void *
 aura_display_shield_thread(void *arg)
 {
 	struct aura_display_shield *sh = (struct aura_display_shield *)arg;
 
 	while (true) {
+		if (sh->st != NULL) {
+			bool trigger_exit = false;
+			uint64_t now_ns = os_monotonic_get_ns();
+			os_mutex_lock(&sh->st->mutex);
+			if (sh->st->buttons[AURA_BTN_HOME] && !sh->st->home_emergency_exit_latch &&
+			    sh->st->home_press_start_ns > 0 &&
+			    now_ns >= sh->st->home_press_start_ns + AURA_HOME_EMERGENCY_EXIT_HOLD_NS) {
+				sh->st->home_emergency_exit_latch = true;
+				trigger_exit = true;
+			}
+			os_mutex_unlock(&sh->st->mutex);
+			if (trigger_exit) {
+				aura_emergency_teardown_and_exit_macos(sh->st, "shield-watchdog");
+				break;
+			}
+		}
+
 		pthread_mutex_lock(&sh->mu);
 		bool stopping = sh->stop_requested;
 		CGDirectDisplayID cur_cap = sh->captured_id;
@@ -568,6 +729,12 @@ aura_display_shield_thread(void *arg)
 		}
 
 		CGDirectDisplayID target = find_active_xreal_display_id();
+		if (target != kCGNullDirectDisplay) {
+			unmirror_xreal_display_if_needed(target, sh->st != NULL ? sh->st->log_level : U_LOGGING_INFO);
+			if (display_overlaps_primary_screen(target)) {
+				target = kCGNullDirectDisplay;
+			}
+		}
 
 		if (cur_cap != kCGNullDirectDisplay && target != cur_cap) {
 			(void)CGDisplayRelease(cur_cap);
@@ -631,28 +798,31 @@ aura_display_shield_start_macos(struct aura_shared_state *st)
 	sh->captured_id = kCGNullDirectDisplay;
 	pthread_mutex_init(&sh->mu, NULL);
 
-	// Hide macOS's 24-pixel global Menu Bar BEFORE any DisplayPort hotplug so WindowServer never
-	// composites white menu-bar pixels (`0xFF` = IEEE-754 `-NaN`) at row y=0 on VBlank #0!
-	if ([NSThread isMainThread]) {
-		@autoreleasepool {
-			NSApplication *app = [NSApplication sharedApplication];
-			if ([app activationPolicy] != NSApplicationActivationPolicyRegular) {
-				[app setActivationPolicy:NSApplicationActivationPolicyRegular];
-			}
-			if (![app isRunning]) {
-				[app finishLaunching];
-			}
-			[app activateIgnoringOtherApps:YES];
-			[app setPresentationOptions:(NSApplicationPresentationHideMenuBar |
-			                             NSApplicationPresentationHideDock)];
-			sh->menu_bar_hidden = true;
-		}
-	}
-
 	// Perform an immediate synchronous capture & black NSWindow shield check before returning
-	// so any already-online Aura display is covered in solid black before USB/gRPC threads start!
+	// so any already-online external Aura display is covered in solid black before USB/gRPC threads start!
 	CGDirectDisplayID initial_target = find_active_xreal_display_id();
 	if (initial_target != kCGNullDirectDisplay) {
+		unmirror_xreal_display_if_needed(initial_target, st != NULL ? st->log_level : U_LOGGING_INFO);
+		if (display_overlaps_primary_screen(initial_target)) {
+			initial_target = kCGNullDirectDisplay;
+		}
+	}
+	if (initial_target != kCGNullDirectDisplay) {
+		if ([NSThread isMainThread]) {
+			@autoreleasepool {
+				NSApplication *app = [NSApplication sharedApplication];
+				if ([app activationPolicy] != NSApplicationActivationPolicyRegular) {
+					[app setActivationPolicy:NSApplicationActivationPolicyRegular];
+				}
+				if (![app isRunning]) {
+					[app finishLaunching];
+				}
+				[app activateIgnoringOtherApps:YES];
+				[app setPresentationOptions:(NSApplicationPresentationHideMenuBar |
+				                             NSApplicationPresentationHideDock)];
+				sh->menu_bar_hidden = true;
+			}
+		}
 		if (CGDisplayCapture(initial_target) == kCGErrorSuccess) {
 			sh->captured_id = initial_target;
 		}
