@@ -302,6 +302,27 @@ init_hand_detection(HandTracking *hgt, onnx_state *wrap)
 	setup_ort_api(hgt, wrap, path);
 
 	setup_model_image_input(hgt, wrap, "inputImg", kDetectionInputSize, kDetectionInputSize);
+
+	// Pre-warm ONNX Runtime type singletons single-threaded during init to avoid
+	// a concurrent first-Run() race in DataTypeImpl::GetTensorType on ORT 1.32+.
+	{
+		OnnxWrapper &w = *wrap->wrap;
+		memset(wrap->wraps[0].data, 0, kDetectionInputSize * kDetectionInputSize * sizeof(float));
+		const OrtValue *ins[] = {wrap->wraps[0].tensor};
+		const char *in_names[] = {wrap->wraps[0].name};
+		OrtValue *outs[] = {nullptr, nullptr, nullptr, nullptr};
+		const char *out_names[] = {"hand_exists", "cx", "cy", "size"};
+		OrtStatus *st = w.api->Run(w.session, nullptr, in_names, ins, 1, out_names, 4, outs);
+		if (st != nullptr) {
+			w.api->ReleaseStatus(st);
+		} else {
+			for (int k = 0; k < 4; k++) {
+				if (outs[k] != nullptr) {
+					w.api->ReleaseValue(outs[k]);
+				}
+			}
+		}
+	}
 }
 
 
@@ -524,6 +545,28 @@ init_keypoint_estimation(HandTracking *hgt, onnx_state *state)
 		ORT_SAFE(wrap, IsTensor(inputimg.tensor, &is_tensor));
 		assert(is_tensor);
 		state->wraps.push_back(inputimg);
+	}
+
+	// Single-threaded warm-up Run() so keypoint session type metadata is initialized
+	// before concurrent worker-pool execution.
+	{
+		memset(state->wraps[0].data, 0, 128 * 128 * sizeof(float));
+		memset(state->wraps[1].data, 0, 42 * sizeof(float));
+		memset(state->wraps[2].data, 0, 1 * sizeof(float));
+		const OrtValue *ins[] = {state->wraps[0].tensor, state->wraps[1].tensor, state->wraps[2].tensor};
+		const char *in_names[] = {state->wraps[0].name, state->wraps[1].name, state->wraps[2].name};
+		OrtValue *outs[] = {nullptr, nullptr, nullptr, nullptr};
+		const char *out_names[] = {"heatmap_xy", "heatmap_depth", "scalar_extras", "curls"};
+		OrtStatus *st = wrap.api->Run(wrap.session, nullptr, in_names, ins, 3, out_names, 4, outs);
+		if (st != nullptr) {
+			wrap.api->ReleaseStatus(st);
+		} else {
+			for (int k = 0; k < 4; k++) {
+				if (outs[k] != nullptr) {
+					wrap.api->ReleaseValue(outs[k]);
+				}
+			}
+		}
 	}
 }
 

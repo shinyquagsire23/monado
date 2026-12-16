@@ -101,7 +101,6 @@ xreal_aura_open_system_impl(struct xrt_builder *xb,
 {
 	(void)xb;
 	(void)config;
-	(void)xfctx;
 	DRV_TRACE_MARKER();
 
 	enum u_logging_level log_level = debug_get_log_option_xreal_aura_log();
@@ -112,7 +111,10 @@ xreal_aura_open_system_impl(struct xrt_builder *xb,
 	struct xrt_device *hmd = NULL;
 	struct xrt_device *left_ctrl = NULL;
 	struct xrt_device *right_ctrl = NULL;
-	if (xreal_aura_create_devices(log_level, &hmd, &left_ctrl, &right_ctrl) != 0 || hmd == NULL) {
+	struct xrt_device *ht_left = NULL;
+	struct xrt_device *ht_right = NULL;
+	if (xreal_aura_create_devices(xfctx, log_level, &hmd, &left_ctrl, &right_ctrl, &ht_left, &ht_right) != 0 ||
+	    hmd == NULL) {
 		return XRT_ERROR_DEVICE_CREATION_FAILED;
 	}
 
@@ -130,6 +132,24 @@ xreal_aura_open_system_impl(struct xrt_builder *xb,
 	if (right_ctrl != NULL) {
 		xsysd->static_xdevs[xsysd->static_xdev_count++] = right_ctrl;
 		tbo->right = right_ctrl;
+	}
+
+	if (ht_left != NULL) {
+		xsysd->static_xdevs[xsysd->static_xdev_count++] = ht_left;
+		tbo->hand_tracking.unobstructed.left = ht_left;
+		if (tbo->left == NULL && ht_left != ht_right) {
+			tbo->left = ht_left;
+		}
+	}
+	if (ht_right != NULL) {
+		// Avoid registering the same `xrt_device *` twice in `static_xdevs` when `ht_left == ht_right`!
+		if (ht_right != ht_left) {
+			xsysd->static_xdevs[xsysd->static_xdev_count++] = ht_right;
+		}
+		tbo->hand_tracking.unobstructed.right = ht_right;
+		if (tbo->right == NULL && ht_left != ht_right) {
+			tbo->right = ht_right;
+		}
 	}
 
 	return XRT_SUCCESS;

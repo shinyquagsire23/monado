@@ -854,6 +854,7 @@ do_capture_logic_mono(class Calibration &c, struct ViewState &view, bool found, 
 	}
 
 	if (c.save_images) {
+#ifndef XRT_OS_OSX
 		char buf[512];
 
 		snprintf(buf, 512, "gray_%ix%i_%03i.png", gray.cols, gray.rows, (int)view.measured_f32.size());
@@ -861,6 +862,7 @@ do_capture_logic_mono(class Calibration &c, struct ViewState &view, bool found, 
 
 		snprintf(buf, 512, "debug_rgb_%03i.jpg", (int)view.measured_f32.size());
 		cv::imwrite(buf, rgb);
+#endif
 	}
 
 	push_model(c);
@@ -936,6 +938,7 @@ do_capture_logic_stereo(class Calibration &c,
 	}
 
 	if (c.save_images) {
+#ifndef XRT_OS_OSX
 		char buf[512];
 
 		snprintf(buf, 512, "gray_%ix%i_%03i.png", gray.cols, gray.rows, (int)c.state.board_models_f32.size());
@@ -943,6 +946,7 @@ do_capture_logic_stereo(class Calibration &c,
 
 		snprintf(buf, 512, "debug_rgb_%03i.jpg", (int)c.state.board_models_f32.size());
 		cv::imwrite(buf, rgb);
+#endif
 	}
 
 	push_model(c);
@@ -1171,7 +1175,9 @@ process_load_image(class Calibration &c, struct xrt_frame *xf)
 		}
 
 		snprintf(buf, 512, "gray_%ux%u_%03i.png", xf->width, xf->height, i);
+#ifndef XRT_OS_OSX
 		c.gray = cv::imread(buf, cv::IMREAD_GRAYSCALE);
+#endif
 
 		if (c.gray.rows == 0 || c.gray.cols == 0) {
 			U_LOG_E("Could not find image '%s'!", buf);
@@ -1343,6 +1349,7 @@ t_calibration_stereo_create(struct xrt_frame_context *xfctx,
 	make_gui_str(c);
 
 	int ret = 0;
+#ifndef XRT_OS_OSX
 	if (debug_get_bool_option_hsv_filter()) {
 		ret = t_debug_hsv_filter_create(xfctx, *out_sink, out_sink);
 	}
@@ -1354,6 +1361,9 @@ t_calibration_stereo_create(struct xrt_frame_context *xfctx,
 	if (debug_get_bool_option_hsv_viewer()) {
 		ret = t_debug_hsv_viewer_create(xfctx, *out_sink, out_sink);
 	}
+#else
+	(void)ret;
+#endif
 
 	// Ensure we only get rgb, yuv, yuyv, uyvy or l8 frames.
 	u_sink_create_to_rgb_yuv_yuyv_uyvy_or_l8(xfctx, *out_sink, out_sink);

@@ -52,7 +52,11 @@
 
 
 //! @todo Get preferred system from systems found at build time
+#ifdef XRT_OS_OSX
+#define PREFERRED_VIT_SYSTEM_LIBRARY "libbasalt.dylib"
+#else
 #define PREFERRED_VIT_SYSTEM_LIBRARY "libbasalt.so"
+#endif
 
 // If you want to increase number of IMUs, look where these macros are used
 #define IMU_COUNT 1

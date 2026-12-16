@@ -8,9 +8,13 @@
 
 #pragma once
 
+#include "xrt/xrt_config_build.h"
+#include "xrt/xrt_config_drivers.h"
 #include "xrt/xrt_config_os.h"
 #include "xrt/xrt_defines.h"
 #include "xrt/xrt_device.h"
+#include "xrt/xrt_frame.h"
+#include "xrt/xrt_tracking.h"
 
 #include "os/os_threading.h"
 #include "os/os_time.h"
@@ -32,6 +36,11 @@ extern "C" {
 #define AURA_PANEL_HEIGHT 1200
 #define AURA_COMBINED_WIDTH 3840
 #define AURA_COMBINED_HEIGHT 1200
+
+#define AURA_CAM_WIDTH 640
+#define AURA_CAM_HEIGHT 512
+#define AURA_UVC_STACKED_HEIGHT 1026
+#define AURA_UVC_FRAME_BYTES (AURA_CAM_WIDTH * AURA_UVC_STACKED_HEIGHT)
 
 #define AURA_CBC_ROWS 39
 #define AURA_CBC_COLS 61
@@ -64,6 +73,7 @@ struct aura_grpc_client;
 struct aura_usb_imu;
 struct aura_hid_buttons;
 struct aura_display_shield;
+struct aura_uvc_macos;
 
 /*!
  * Refcounted shared hardware state across the HMD and left/right companion
@@ -81,6 +91,7 @@ struct aura_shared_state
 	struct aura_usb_imu *usb_imu;
 	struct aura_hid_buttons *hid_buttons;
 	struct aura_display_shield *display_shield;
+	struct aura_uvc_macos *uvc_macos;
 
 	//! 3DoF sensor fusion & pose history (`DISPLAY` optical frame in OpenXR right-handed coords).
 	struct m_imu_3dof fusion;
@@ -161,8 +172,32 @@ struct aura_shared_state
 	uint64_t lsr_valid_frames_encoded;
 	uint64_t last_encoded_lsr_ts_ns;
 	struct xrt_quat latest_imu_orientation;
+	uint64_t latest_imu_host_ts_ns;
 	uint64_t latest_imu_lsr_ts_ns;
 	bool has_latest_imu_pose;
+
+	//! Stereo fisheye UVC perception stream (`640x1026` Y8 on EP 0x83), Basalt 6DoF SLAM, and Mercury hand tracking.
+	struct os_mutex slam_query_mutex;
+	bool slam_wanted;
+	bool hand_tracking_wanted;
+	bool slam_active;
+	bool slam_tracked;
+	bool slam_origin_seeded;
+	bool slam_recenter_pending;
+	bool hand_tracking_active;
+	bool own_xfctx_active;
+	struct xrt_frame_context own_xfctx;
+	struct xrt_tracked_slam *slam;
+	struct xrt_slam_sinks tracking_sinks;
+	bool tracking_sinks_ready;
+	struct xrt_pose slam_imu0_from_display;
+	struct xrt_pose slam_recenter_offset;
+	uint64_t last_slam_imu_ts_ns;
+	uint64_t last_slam_cam_ts_ns;
+	uint64_t uvc_stereo_frames;
+	uint64_t uvc_bad_frames;
+	uint64_t last_uvc_exposure_ns;
+	uint32_t last_uvc_frame_counter;
 
 	//! Device identification read over gRPC `PRODUCT_INFO` / `SOFTWARE_INFO`.
 	char serial_number[64];
@@ -185,6 +220,24 @@ aura_shared_to_lsr_clock_ns(const struct aura_shared_state *st, uint64_t host_mo
 
 struct aura_shared_state *
 aura_shared_create(enum u_logging_level log_level);
+
+/*!
+ * Initialize Basalt 6DoF Visual-Inertial SLAM and/or Mercury stereo fisheye
+ * optical hand tracking attached to `hmd` and `xfctx`.
+ */
+void
+aura_shared_setup_slam_and_hand_tracking(struct aura_shared_state *st,
+                                         struct xrt_frame_context *xfctx,
+                                         struct xrt_device *hmd,
+                                         struct xrt_device **out_ht_device);
+
+/*!
+ * Slice a completed `640x1026` Y8 UVC perception frame (`top 640x512 = trackingC`,
+ * `bottom 640x512 = trackingD`, `row 1024 = 0xDEADBEAF` GPIO shutter timestamp)
+ * into synchronized `XRT_FORMAT_L8` stereo frames and push to SLAM / Mercury sinks.
+ */
+void
+aura_shared_push_stereo_frame(struct aura_shared_state *st, const uint8_t *uvc_frame_640x1026);
 
 struct aura_shared_state *
 aura_shared_retain(struct aura_shared_state *st);
@@ -293,6 +346,12 @@ aura_display_shield_stop_macos(struct aura_display_shield *shield);
 
 void
 aura_emergency_teardown_and_exit_macos(struct aura_shared_state *st, const char *source_tag);
+
+struct aura_uvc_macos *
+aura_uvc_macos_start(struct aura_shared_state *st);
+
+void
+aura_uvc_macos_stop(struct aura_uvc_macos *uvc);
 #elif defined(XRT_OS_LINUX) || defined(XRT_OS_WINDOWS)
 /*
  * Platform extension points for future Linux/Windows ports once USB-C PD

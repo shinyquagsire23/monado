@@ -27,7 +27,9 @@
 #include <queue>
 #include <iomanip>
 
-#ifdef XRT_HAVE_OPENCV
+#include "xrt/xrt_config_os.h"
+
+#if defined(XRT_HAVE_OPENCV) && !defined(XRT_OS_OSX)
 #include <opencv2/imgcodecs.hpp>
 #endif
 
@@ -213,15 +215,31 @@ euroc_recorder_save_frame(euroc_recorder *er, struct xrt_frame *frame, int cam_i
 	uint64_t ts = frame->timestamp;
 
 	assert(frame->format == XRT_FORMAT_L8 || frame->format == XRT_FORMAT_R8G8B8); // Only formats supported
+#if defined(XRT_HAVE_OPENCV) && !defined(XRT_OS_OSX)
 	string file_extension = er->use_jpg ? ".jpg" : ".png";
 	string filename = std::to_string(ts) + file_extension;
 	string img_path = er->path + "/mav0/" + cam_name + "/data/" + filename;
 
-#ifdef XRT_HAVE_OPENCV
 	auto img_type = frame->format == XRT_FORMAT_L8 ? CV_8UC1 : CV_8UC3;
 	cv::Mat img{(int)frame->height, (int)frame->width, img_type, frame->data, frame->stride};
 	cv::imwrite(img_path, img);
+#elif defined(XRT_OS_OSX)
+	bool is_gray = (frame->format == XRT_FORMAT_L8);
+	string file_extension = is_gray ? ".pgm" : ".ppm";
+	string filename = std::to_string(ts) + file_extension;
+	string img_path = er->path + "/mav0/" + cam_name + "/data/" + filename;
+	ofstream out(img_path, std::ios::binary);
+	if (out.is_open()) {
+		out << (is_gray ? "P5\n" : "P6\n") << frame->width << " " << frame->height << "\n255\n";
+		const size_t row_bytes = (size_t)frame->width * (is_gray ? 1 : 3);
+		for (uint32_t y = 0; y < frame->height; y++) {
+			out.write(reinterpret_cast<const char *>(frame->data + (size_t)y * frame->stride), row_bytes);
+		}
+	}
 #else
+	string file_extension = er->use_jpg ? ".jpg" : ".png";
+	string filename = std::to_string(ts) + file_extension;
+	string img_path = er->path + "/mav0/" + cam_name + "/data/" + filename;
 	U_LOG_W("OpenCV not built, unable to save %s", img_path.c_str());
 #endif
 

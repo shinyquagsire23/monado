@@ -39,6 +39,19 @@ DEBUG_GET_ONCE_BOOL_OPTION(aura_auto_knock, "AURA_AUTO_KNOCK", true)
 DEBUG_GET_ONCE_BOOL_OPTION(aura_force_rebounce, "AURA_FORCE_REBOUNCE", false)
 DEBUG_GET_ONCE_BOOL_OPTION(aura_lsr_clean_boot, "AURA_LSR_CLEAN_BOOT", true)
 DEBUG_GET_ONCE_OPTION(aura_knock_path, "AURA_KNOCK_PATH", NULL)
+#if !defined(XRT_OS_OSX)
+DEBUG_GET_ONCE_NUM_OPTION(aura_cam_fps, "AURA_CAM_FPS", 30)
+#endif
+
+#define AURA_IFACE_UVC_CTRL 3
+#define AURA_IFACE_UVC_STREAM 4
+#define AURA_EP_UVC_IN 0x83
+#define AURA_UVC_NUM_URBS 6
+#define AURA_UVC_DEFAULT_MAX_PAYLOAD 262144u
+#define AURA_UVC_SET_CUR 0x01
+#define AURA_UVC_GET_CUR 0x81
+#define AURA_UVC_VS_PROBE_CONTROL 0x0100
+#define AURA_UVC_VS_COMMIT_CONTROL 0x0200
 
 #define AURA_IFACE_TIMESYNC 7
 #define AURA_EP_TIMESYNC_OUT 0x03
@@ -63,11 +76,22 @@ struct aura_usb_imu
 	bool closing_dev;
 	bool claimed_imu;
 	bool claimed_timesync;
+	bool claimed_uvc_ctrl;
+	bool claimed_uvc_stream;
 	bool timesync_converged;
 	bool tried_auto_knock;
 
 	struct libusb_transfer *urbs[AURA_IMU_NUM_URBS];
 	uint8_t urb_bufs[AURA_IMU_NUM_URBS][AURA_IMU_URB_BUF_SIZE];
+	struct libusb_transfer *uvc_urbs[AURA_UVC_NUM_URBS];
+	uint8_t *uvc_urb_bufs[AURA_UVC_NUM_URBS];
+	uint32_t uvc_max_payload;
+	uint8_t uvc_frame_buf[AURA_UVC_FRAME_BYTES];
+	size_t uvc_frame_len;
+	uint8_t uvc_cur_fid;
+	bool uvc_has_fid;
+	bool uvc_frame_bad;
+	bool logged_first_uvc_frame;
 	struct libusb_transfer *ts_in_urb;
 	uint8_t ts_in_buf[1024];
 	struct libusb_transfer *ts_out_req_urb;
@@ -109,6 +133,99 @@ read_lef32(const uint8_t *p)
 	memcpy(&v, p, 4);
 	return v;
 }
+
+#if !defined(XRT_OS_OSX)
+static void
+write_le16(uint8_t *p, uint16_t v)
+{
+	memcpy(p, &v, 2);
+}
+
+static void
+write_le32(uint8_t *p, uint32_t v)
+{
+	memcpy(p, &v, 4);
+}
+
+/*!
+ * Negotiate UVC 1.00 `VS_PROBE_CONTROL` / `VS_COMMIT_CONTROL` on Interface 4
+ * (`XREAL AURA Perception`, Bulk `EP 0x83`):
+ *   Format 1 (`FORMAT_UNCOMPRESSED` `Y8  `), Frame 1 (`640x1026`), 30/60 FPS.
+ */
+static bool
+configure_aura_uvc_perception_stream(struct aura_usb_imu *imu)
+{
+	uint8_t ctrl[26];
+	memset(ctrl, 0, sizeof(ctrl));
+
+	// Read device default probe block if supported (UVC 1.00 26-byte structure).
+	(void)libusb_control_transfer(imu->dev,
+	                              (uint8_t)(LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS |
+	                                        LIBUSB_RECIPIENT_INTERFACE),
+	                              AURA_UVC_GET_CUR, AURA_UVC_VS_PROBE_CONTROL, AURA_IFACE_UVC_STREAM, ctrl,
+	                              sizeof(ctrl), 500);
+
+	int req_fps = (int)debug_get_num_option_aura_cam_fps();
+	uint32_t interval_100ns = (req_fps >= 60) ? 166666u : (req_fps <= 10 ? 1000000u : 333333u);
+
+	write_le16(ctrl + 0, 0x0001u); // bmHint: dwFrameInterval fixed
+	ctrl[2] = 1;                   // bFormatIndex = 1 (Y8)
+	ctrl[3] = 1;                   // bFrameIndex  = 1 (640x1026)
+	write_le32(ctrl + 4, interval_100ns);
+
+	int rc = libusb_control_transfer(
+	    imu->dev, (uint8_t)(LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE),
+	    AURA_UVC_SET_CUR, AURA_UVC_VS_PROBE_CONTROL, AURA_IFACE_UVC_STREAM, ctrl, sizeof(ctrl), 500);
+	if (rc < 0) {
+		U_LOG_IFL_W(imu->st->log_level, "XREAL Aura: UVC VS_PROBE_CONTROL SET_CUR failed: %s",
+		            libusb_error_name(rc));
+		return false;
+	}
+
+	uint8_t negotiated[26];
+	memset(negotiated, 0, sizeof(negotiated));
+	rc = libusb_control_transfer(
+	    imu->dev, (uint8_t)(LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE),
+	    AURA_UVC_GET_CUR, AURA_UVC_VS_PROBE_CONTROL, AURA_IFACE_UVC_STREAM, negotiated, sizeof(negotiated), 500);
+	if (rc >= 26) {
+		memcpy(ctrl, negotiated, sizeof(ctrl));
+	}
+
+	// Re-assert desired format/frame/interval before COMMIT in case GET_CUR returned stale fields.
+	write_le16(ctrl + 0, 0x0001u);
+	ctrl[2] = 1;
+	ctrl[3] = 1;
+	write_le32(ctrl + 4, interval_100ns);
+
+	uint32_t max_frame = read_le32(ctrl + 18);
+	uint32_t max_payload = read_le32(ctrl + 22);
+	if (max_payload < 4096u || max_payload > 1048576u) {
+		max_payload = AURA_UVC_DEFAULT_MAX_PAYLOAD;
+	}
+
+	rc = libusb_control_transfer(
+	    imu->dev, (uint8_t)(LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE),
+	    AURA_UVC_SET_CUR, AURA_UVC_VS_COMMIT_CONTROL, AURA_IFACE_UVC_STREAM, ctrl, sizeof(ctrl), 500);
+	if (rc < 0) {
+		U_LOG_IFL_W(imu->st->log_level, "XREAL Aura: UVC VS_COMMIT_CONTROL SET_CUR failed: %s",
+		            libusb_error_name(rc));
+		return false;
+	}
+
+	(void)libusb_clear_halt(imu->dev, AURA_EP_UVC_IN);
+	imu->uvc_max_payload = max_payload;
+	imu->uvc_frame_len = 0;
+	imu->uvc_has_fid = false;
+	imu->uvc_frame_bad = false;
+	imu->logged_first_uvc_frame = false;
+
+	U_LOG_IFL_I(imu->st->log_level,
+	            "XREAL Aura: configured UVC perception stereo camera (iface 3/4, EP 0x83, 640x1026 Y8 @ %.1f Hz, "
+	            "max_frame=%u B, max_payload=%u B)",
+	            1e7 / (double)interval_100ns, max_frame, max_payload);
+	return true;
+}
+#endif
 
 /*!
  * Inspect whether `3318:043a` is attached, and return:
@@ -490,17 +607,20 @@ open_aura_usb_interfaces(struct aura_usb_imu *imu)
 		imu->tried_auto_knock = true;
 		if (force_bounce || mode == 1 || check_aura_on_usb_pd()) {
 			os_mutex_lock(&imu->st->mutex);
+			imu->st->rebounce_in_progress = true;
 			imu->st->usb_timesync_converged = false;
 			imu->st->lsr_valid_frames_encoded = 0;
 			imu->st->last_encoded_lsr_ts_ns = 0;
 			imu->st->has_latest_imu_pose = false;
 			os_mutex_unlock(&imu->st->mutex);
 
-			if (try_auto_knock_into_halo_mode(imu->st, imu->ctx, imu->st->log_level)) {
-				os_mutex_lock(&imu->st->mutex);
+			bool knocked = try_auto_knock_into_halo_mode(imu->st, imu->ctx, imu->st->log_level);
+			os_mutex_lock(&imu->st->mutex);
+			imu->st->rebounce_in_progress = false;
+			if (knocked) {
 				imu->st->boot_was_shielded = true;
-				os_mutex_unlock(&imu->st->mutex);
 			}
+			os_mutex_unlock(&imu->st->mutex);
 			mode = check_aura_usb_personality(imu->ctx);
 		}
 	}
@@ -515,7 +635,13 @@ open_aura_usb_interfaces(struct aura_usb_imu *imu)
 		return false;
 	}
 
+#if !defined(XRT_OS_OSX)
+	// On macOS, libusb's auto-detach invokes USBDeviceReEnumerate(kUSBReEnumerateCaptureDeviceMask)
+	// across the entire composite device, which would detach AppleUSBNCMData (CDC-NCM TLS gRPC)!
+	// Interface 7 & 8 are Vendor-Specific (0xFF) and claim cleanly without detaching kernel drivers,
+	// while Interface 3 & 4 (UVC perception) are seized per-interface via IOUSBHostInterface.
 	(void)libusb_set_auto_detach_kernel_driver(imu->dev, 1);
+#endif
 
 	int rc = libusb_claim_interface(imu->dev, AURA_IFACE_IMU);
 	if (rc != 0) {
@@ -539,9 +665,39 @@ open_aura_usb_interfaces(struct aura_usb_imu *imu)
 		imu->claimed_timesync = true;
 	}
 
+#if !defined(XRT_OS_OSX)
+	if (imu->st != NULL && (imu->st->slam_wanted || imu->st->hand_tracking_wanted)) {
+		int rc_ctrl = libusb_claim_interface(imu->dev, AURA_IFACE_UVC_CTRL);
+		int rc_strm = libusb_claim_interface(imu->dev, AURA_IFACE_UVC_STREAM);
+		if (rc_ctrl == 0) {
+			imu->claimed_uvc_ctrl = true;
+		}
+		if (rc_strm == 0) {
+			imu->claimed_uvc_stream = true;
+			if (!configure_aura_uvc_perception_stream(imu)) {
+				(void)libusb_release_interface(imu->dev, AURA_IFACE_UVC_STREAM);
+				imu->claimed_uvc_stream = false;
+				if (imu->claimed_uvc_ctrl) {
+					(void)libusb_release_interface(imu->dev, AURA_IFACE_UVC_CTRL);
+					imu->claimed_uvc_ctrl = false;
+				}
+			}
+		} else {
+			U_LOG_IFL_W(imu->st->log_level,
+			            "XREAL Aura: failed to claim UVC perception interface 4 (EP 0x83): %s",
+			            libusb_error_name(rc_strm));
+			if (imu->claimed_uvc_ctrl) {
+				(void)libusb_release_interface(imu->dev, AURA_IFACE_UVC_CTRL);
+				imu->claimed_uvc_ctrl = false;
+			}
+		}
+	}
+#endif
+
 	U_LOG_IFL_I(imu->st->log_level,
-	            "XREAL Aura: claimed 2 kHz USB IMU interface 8 (EP 0x87%s)",
-	            imu->claimed_timesync ? " + interface 7 USB time-sync" : "");
+	            "XREAL Aura: claimed 2 kHz USB IMU interface 8 (EP 0x87%s%s)",
+	            imu->claimed_timesync ? " + interface 7 USB time-sync" : "",
+	            imu->claimed_uvc_stream ? " + interface 3/4 UVC perception camera" : "");
 	os_mutex_unlock(&imu->dev_mutex);
 	return true;
 }
@@ -559,6 +715,14 @@ close_aura_usb_interfaces(struct aura_usb_imu *imu)
 		os_mutex_unlock(&imu->dev_mutex);
 		os_nanosleep(U_TIME_1MS_IN_NS * 2);
 		os_mutex_lock(&imu->dev_mutex);
+	}
+	if (imu->claimed_uvc_stream) {
+		(void)libusb_release_interface(imu->dev, AURA_IFACE_UVC_STREAM);
+		imu->claimed_uvc_stream = false;
+	}
+	if (imu->claimed_uvc_ctrl) {
+		(void)libusb_release_interface(imu->dev, AURA_IFACE_UVC_CTRL);
+		imu->claimed_uvc_ctrl = false;
 	}
 	if (imu->claimed_timesync) {
 		(void)libusb_release_interface(imu->dev, AURA_IFACE_TIMESYNC);
@@ -795,6 +959,98 @@ aura_imu_urb_cb(struct libusb_transfer *xfer)
 	}
 }
 
+static void LIBUSB_CALL
+aura_uvc_urb_cb(struct libusb_transfer *xfer)
+{
+	struct aura_usb_imu *imu = (struct aura_usb_imu *)xfer->user_data;
+
+	if (xfer->status == LIBUSB_TRANSFER_COMPLETED && xfer->actual_length >= 2) {
+		const uint8_t *buf = xfer->buffer;
+		int len = xfer->actual_length;
+		uint8_t hdr_len = buf[0];
+		uint8_t hdr_info = buf[1];
+
+		if (hdr_len >= 2 && hdr_len <= 12 && len >= (int)hdr_len && (hdr_info & 0x80u) != 0) {
+			uint8_t fid = (uint8_t)(hdr_info & 0x01u);
+			bool eof = (hdr_info & 0x02u) != 0;
+			bool err = (hdr_info & 0x40u) != 0;
+
+			if (imu->uvc_has_fid && fid != imu->uvc_cur_fid) {
+				if (!imu->uvc_frame_bad && imu->uvc_frame_len == AURA_UVC_FRAME_BYTES) {
+					if (!imu->logged_first_uvc_frame) {
+						imu->logged_first_uvc_frame = true;
+						U_LOG_IFL_I(imu->st->log_level,
+						            "XREAL Aura: receiving live 640x1026 Y8 stereo perception frames on EP 0x83!");
+					}
+					aura_shared_push_stereo_frame(imu->st, imu->uvc_frame_buf);
+				} else if (imu->uvc_frame_len > 0) {
+					os_mutex_lock(&imu->st->mutex);
+					imu->st->uvc_bad_frames++;
+					os_mutex_unlock(&imu->st->mutex);
+				}
+				imu->uvc_frame_len = 0;
+				imu->uvc_frame_bad = false;
+			}
+			imu->uvc_cur_fid = fid;
+			imu->uvc_has_fid = true;
+
+			if (err) {
+				imu->uvc_frame_bad = true;
+			}
+
+			size_t chunk = (size_t)(len - (int)hdr_len);
+			if (chunk > 0) {
+				if (imu->uvc_frame_len + chunk <= AURA_UVC_FRAME_BYTES) {
+					memcpy(imu->uvc_frame_buf + imu->uvc_frame_len, buf + hdr_len, chunk);
+					imu->uvc_frame_len += chunk;
+				} else {
+					imu->uvc_frame_bad = true;
+				}
+			}
+
+			if (eof || len < (int)imu->uvc_max_payload) {
+				if (!imu->uvc_frame_bad && imu->uvc_frame_len == AURA_UVC_FRAME_BYTES) {
+					if (!imu->logged_first_uvc_frame) {
+						imu->logged_first_uvc_frame = true;
+						U_LOG_IFL_I(imu->st->log_level,
+						            "XREAL Aura: receiving live 640x1026 Y8 stereo perception frames on EP 0x83!");
+					}
+					aura_shared_push_stereo_frame(imu->st, imu->uvc_frame_buf);
+				} else if (imu->uvc_frame_len > 0) {
+					os_mutex_lock(&imu->st->mutex);
+					imu->st->uvc_bad_frames++;
+					os_mutex_unlock(&imu->st->mutex);
+				}
+				imu->uvc_frame_len = 0;
+				imu->uvc_frame_bad = false;
+			}
+		} else if (len > 0) {
+			// Continuation packet if host XHCI ever split below dwMaxPayloadTransferSize
+			size_t chunk = (size_t)len;
+			if (imu->uvc_frame_len + chunk <= AURA_UVC_FRAME_BYTES) {
+				memcpy(imu->uvc_frame_buf + imu->uvc_frame_len, buf, chunk);
+				imu->uvc_frame_len += chunk;
+			} else {
+				imu->uvc_frame_bad = true;
+			}
+		}
+	}
+
+	if (!imu->stopping_urbs && xfer->status != LIBUSB_TRANSFER_CANCELLED &&
+	    xfer->status != LIBUSB_TRANSFER_NO_DEVICE && xfer->status != LIBUSB_TRANSFER_ERROR &&
+	    xfer->status != LIBUSB_TRANSFER_STALL) {
+		if (libusb_submit_transfer(xfer) == 0) {
+			return;
+		}
+	}
+	if (xfer->status == LIBUSB_TRANSFER_NO_DEVICE) {
+		imu->urb_device_lost = true;
+	}
+	if (imu->urbs_in_flight > 0) {
+		imu->urbs_in_flight--;
+	}
+}
+
 static bool
 start_async_imu_urbs(struct aura_usb_imu *imu, libusb_device_handle *dev)
 {
@@ -839,6 +1095,25 @@ start_async_imu_urbs(struct aura_usb_imu *imu, libusb_device_handle *dev)
 			}
 		}
 	}
+
+	if (submitted > 0 && imu->claimed_uvc_stream && imu->uvc_max_payload >= 4096u) {
+		for (int i = 0; i < AURA_UVC_NUM_URBS; i++) {
+			if (imu->uvc_urb_bufs[i] == NULL) {
+				imu->uvc_urb_bufs[i] = (uint8_t *)malloc(imu->uvc_max_payload);
+			}
+			if (imu->uvc_urbs[i] == NULL) {
+				imu->uvc_urbs[i] = libusb_alloc_transfer(0);
+			}
+			if (imu->uvc_urb_bufs[i] == NULL || imu->uvc_urbs[i] == NULL) {
+				continue;
+			}
+			libusb_fill_bulk_transfer(imu->uvc_urbs[i], dev, AURA_EP_UVC_IN, imu->uvc_urb_bufs[i],
+			                          (int)imu->uvc_max_payload, aura_uvc_urb_cb, imu, 0 /* unlimited */);
+			if (libusb_submit_transfer(imu->uvc_urbs[i]) == 0) {
+				imu->urbs_in_flight++;
+			}
+		}
+	}
 	return submitted > 0;
 }
 
@@ -849,6 +1124,11 @@ stop_and_drain_async_imu_urbs(struct aura_usb_imu *imu)
 	for (int i = 0; i < AURA_IMU_NUM_URBS; i++) {
 		if (imu->urbs[i] != NULL) {
 			(void)libusb_cancel_transfer(imu->urbs[i]);
+		}
+	}
+	for (int i = 0; i < AURA_UVC_NUM_URBS; i++) {
+		if (imu->uvc_urbs[i] != NULL) {
+			(void)libusb_cancel_transfer(imu->uvc_urbs[i]);
 		}
 	}
 	if (imu->ts_in_urb != NULL) {
@@ -871,6 +1151,16 @@ stop_and_drain_async_imu_urbs(struct aura_usb_imu *imu)
 		if (imu->urbs[i] != NULL) {
 			libusb_free_transfer(imu->urbs[i]);
 			imu->urbs[i] = NULL;
+		}
+	}
+	for (int i = 0; i < AURA_UVC_NUM_URBS; i++) {
+		if (imu->uvc_urbs[i] != NULL) {
+			libusb_free_transfer(imu->uvc_urbs[i]);
+			imu->uvc_urbs[i] = NULL;
+		}
+		if (imu->uvc_urb_bufs[i] != NULL) {
+			free(imu->uvc_urb_bufs[i]);
+			imu->uvc_urb_bufs[i] = NULL;
 		}
 	}
 	if (imu->ts_in_urb != NULL) {

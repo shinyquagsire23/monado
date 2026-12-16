@@ -10,10 +10,19 @@
 #include "aura_internal.h"
 #include "aura_mesh_fallback.inc"
 
+#include "../multi_wrapper/multi.h"
+#ifdef XRT_BUILD_DRIVER_HANDTRACKING
+#include "../ht/ht_interface.h"
+#endif
+
 #include "math/m_mathinclude.h"
+#include "math/m_space.h"
 #include "math/m_vec3.h"
+#include "tracking/t_tracking.h"
 #include "util/u_debug.h"
+#include "util/u_frame.h"
 #include "util/u_misc.h"
+#include "util/u_sink.h"
 
 #include <assert.h>
 #include <math.h>
@@ -28,6 +37,8 @@ DEBUG_GET_ONCE_BOOL_OPTION(aura_watch_x1_logs, "AURA_WATCH_X1_LOGS", false)
 DEBUG_GET_ONCE_BOOL_OPTION(aura_button_hw_control, "AURA_BUTTON_HW_CONTROL", false)
 DEBUG_GET_ONCE_NUM_OPTION(aura_brightness, "AURA_BRIGHTNESS", 70)
 DEBUG_GET_ONCE_NUM_OPTION(aura_dimming, "AURA_DIMMING", 4)
+DEBUG_GET_ONCE_BOOL_OPTION(aura_slam, "AURA_SLAM", true)
+DEBUG_GET_ONCE_BOOL_OPTION(aura_hand_tracking, "AURA_HAND_TRACKING", true)
 
 /*
  * Optional optical display pitch tweak (degrees) relative to factory `THIRD_EYE` (`eye-left`).
@@ -56,6 +67,19 @@ static const struct xrt_quat k_thirdeye_from_imu0 = {
     .y = +0.04171829f,
     .z = -0.00934464f,
     .w = +0.99632178f,
+};
+
+//! Factory `IMU_0 -> THIRD_EYE` translation in `IMU_0` meters (`glasses_calibration_device_profile.textproto`).
+static const struct xrt_vec3 k_imu0_p_thirdeye = {
+    +0.05969035f,
+    -0.01804555f,
+    +0.03354879f,
+};
+
+//! Basalt Z-up World (`+X right, +Y forward, +Z up`) -> OpenXR Y-up World (`+X right, +Y up, -Z forward`): `R_x(-90 deg)`.
+static const struct xrt_pose k_oxr_from_basalt_world = {
+    .orientation = {.x = -0.70710678f, .y = 0.0f, .z = 0.0f, .w = +0.70710678f},
+    .position = {0.0f, 0.0f, 0.0f},
 };
 
 static struct xrt_quat
@@ -152,6 +176,7 @@ aura_shared_create(enum u_logging_level log_level)
 {
 	struct aura_shared_state *st = U_TYPED_CALLOC(struct aura_shared_state);
 	os_mutex_init(&st->mutex);
+	os_mutex_init(&st->slam_query_mutex);
 	st->refcount = 1;
 	st->log_level = log_level;
 	st->hw_active = true;
@@ -186,6 +211,10 @@ aura_shared_create(enum u_logging_level log_level)
 	}
 	st->display_pitch_offset_deg = pitch_deg;
 	st->display_from_imu0 = build_display_from_imu0_quat(pitch_deg);
+	math_quat_invert(&st->display_from_imu0, &st->slam_imu0_from_display.orientation);
+	math_quat_normalize(&st->slam_imu0_from_display.orientation);
+	st->slam_imu0_from_display.position = k_imu0_p_thirdeye;
+	st->slam_recenter_offset = (struct xrt_pose)XRT_POSE_IDENTITY;
 	U_LOG_IFL_I(st->log_level, "XREAL Aura: optical display pitch offset = %.2f deg (AURA_PITCH_OFFSET_DEG)",
 	            st->display_pitch_offset_deg);
 
@@ -255,9 +284,20 @@ aura_shared_create(enum u_logging_level log_level)
 	st->lsr_clock_epoch_ns =
 	    (create_mono_ns > UINT64_C(1000000000)) ? (create_mono_ns - UINT64_C(1000000000)) : UINT64_C(0);
 	st->latest_imu_orientation = (struct xrt_quat)XRT_QUAT_IDENTITY;
+	st->latest_imu_host_ts_ns = 0;
 	st->latest_imu_lsr_ts_ns = 0;
 	st->has_latest_imu_pose = false;
-	U_LOG_IFL_I(st->log_level, "XREAL Aura: on-glasses X1 hardware 3DoF LSR + GDC = %s (AURA_HW_LSR)",
+#ifdef XRT_FEATURE_SLAM
+	st->slam_wanted = !windowed_only && debug_get_bool_option_aura_slam();
+#else
+	st->slam_wanted = false;
+#endif
+#ifdef XRT_BUILD_DRIVER_HANDTRACKING
+	st->hand_tracking_wanted = !windowed_only && debug_get_bool_option_aura_hand_tracking();
+#else
+	st->hand_tracking_wanted = false;
+#endif
+	U_LOG_IFL_I(st->log_level, "XREAL Aura: on-glasses X1 hardware 3DoF/6DoF LSR + GDC = %s (AURA_HW_LSR)",
 	            st->hw_lsr_enabled ? "ENABLED (LSR_LOCATION_FRAMES + 1280x1 pixel row)" : "DISABLED (LSR_LOCATION_HOST)");
 
 	if (!windowed_only) {
@@ -265,6 +305,9 @@ aura_shared_create(enum u_logging_level log_level)
 		// Start black CoreGraphics display shield BEFORE USB auto-knock so macOS's white menu bar
 		// at row y=0 can never be scanned out to X1 Flinger during Halo DP bring-up!
 		st->display_shield = aura_display_shield_start_macos(st);
+		// Arm `kIOFirstPublishNotification` BEFORE `aura_usb_imu_start` so we claim UVC perception
+		// Interface 3 & 4 ahead of macOS `UVCAssistant` with zero root/suid privileges!
+		st->uvc_macos = aura_uvc_macos_start(st);
 #elif defined(XRT_OS_LINUX)
 		if (st->hw_lsr_enabled) {
 			assert(!"XREAL Aura desktop y=0 LSR shield / DRM lease bring-up not implemented on Linux");
@@ -382,15 +425,20 @@ aura_shared_shutdown_hardware(struct aura_shared_state *st)
 #ifdef XRT_OS_OSX
 	struct aura_hid_buttons *hid_buttons = NULL;
 	struct aura_display_shield *display_shield = NULL;
+	struct aura_uvc_macos *uvc_macos = NULL;
 #endif
 
 	os_mutex_lock(&st->mutex);
 	uint64_t usb_n = st->usb_imu_samples;
 	uint64_t usb_drops = st->usb_imu_dropped_frames;
 	uint64_t grpc_n = st->grpc_imu_samples;
+	uint64_t uvc_n = st->uvc_stereo_frames;
+	uint64_t uvc_bad = st->uvc_bad_frames;
 	double wire_ms = st->last_usb_wire_latency_ms;
 	st->shutting_down = true;
 	st->hw_active = false;
+	st->tracking_sinks_ready = false;
+	memset(&st->tracking_sinks, 0, sizeof(st->tracking_sinks));
 	grpc = st->grpc;
 	st->grpc = NULL;
 	usb_imu = st->usb_imu;
@@ -400,14 +448,17 @@ aura_shared_shutdown_hardware(struct aura_shared_state *st)
 	st->hid_buttons = NULL;
 	display_shield = st->display_shield;
 	st->display_shield = NULL;
+	uvc_macos = st->uvc_macos;
+	st->uvc_macos = NULL;
 #endif
 	os_mutex_unlock(&st->mutex);
 
-	if (usb_n > 0 || grpc_n > 0) {
+	if (usb_n > 0 || grpc_n > 0 || uvc_n > 0) {
 		U_LOG_IFL_I(st->log_level,
-		            "XREAL Aura IMU telemetry: usb_samples=%llu usb_dropped=%llu grpc_samples=%llu last_usb_wire_age=%.2f ms",
+		            "XREAL Aura telemetry: usb_imu=%llu usb_dropped=%llu grpc_imu=%llu uvc_stereo=%llu (bad=%llu) "
+		            "last_usb_wire_age=%.2f ms",
 		            (unsigned long long)usb_n, (unsigned long long)usb_drops, (unsigned long long)grpc_n,
-		            wire_ms);
+		            (unsigned long long)uvc_n, (unsigned long long)uvc_bad, wire_ms);
 	}
 
 	// 1. Stop gRPC first so it synchronously sends DISPLAY_DISABLED + LSR_LOCATION_HOST before shield release!
@@ -415,6 +466,9 @@ aura_shared_shutdown_hardware(struct aura_shared_state *st)
 		aura_grpc_client_stop_and_blank(grpc);
 	}
 #ifdef XRT_OS_OSX
+	if (uvc_macos != NULL) {
+		aura_uvc_macos_stop(uvc_macos);
+	}
 	if (hid_buttons != NULL) {
 		aura_hid_buttons_stop_macos(hid_buttons);
 	}
@@ -449,8 +503,14 @@ aura_shared_release(struct aura_shared_state *st)
 
 	aura_shared_shutdown_hardware(st);
 
+	if (st->own_xfctx_active) {
+		xrt_frame_context_destroy_nodes(&st->own_xfctx);
+		st->own_xfctx_active = false;
+	}
+
 	m_imu_3dof_close(&st->fusion);
 	m_relation_history_destroy(&st->relation_hist);
+	os_mutex_destroy(&st->slam_query_mutex);
 	os_mutex_destroy(&st->mutex);
 	free(st);
 }
@@ -728,19 +788,21 @@ aura_shared_push_imu_sample(struct aura_shared_state *st,
 	}
 	if (st->pending_wear_recenter_ns != 0 && now_host_ns >= st->pending_wear_recenter_ns) {
 		st->yaw_offset = compute_inverse_yaw(&st->fusion.rot);
+		st->slam_recenter_pending = true;
 		st->pending_wear_recenter_ns = 0;
-		U_LOG_IFL_I(st->log_level, "XREAL Aura: glasses worn & settled -> auto-recentered 3DoF forward yaw");
+		U_LOG_IFL_I(st->log_level, "XREAL Aura: glasses worn & settled -> auto-recentered forward yaw / 6DoF origin");
 	}
 
-	// 5. Check if Home button has been held >= 600 ms to trigger 3DoF yaw recenter,
+	// 5. Check if Home button has been held >= 600 ms to trigger 3DoF yaw / 6DoF origin recenter,
 	//    or >= 10 s to trigger emergency Monado window teardown & host app exit.
 	bool trigger_emergency_exit = false;
 	if (st->buttons[AURA_BTN_HOME] && st->home_press_start_ns > 0) {
 		if (!st->home_recenter_latch &&
 		    now_host_ns >= st->home_press_start_ns + AURA_HOME_RECENTER_HOLD_NS) {
 			st->yaw_offset = compute_inverse_yaw(&st->fusion.rot);
+			st->slam_recenter_pending = true;
 			st->home_recenter_latch = true;
-			U_LOG_IFL_I(st->log_level, "XREAL Aura: Home held 600ms -> recentered 3DoF forward yaw");
+			U_LOG_IFL_I(st->log_level, "XREAL Aura: Home held 600ms -> recentered forward yaw / 6DoF origin");
 		}
 		if (!st->home_emergency_exit_latch &&
 		    now_host_ns >= st->home_press_start_ns + AURA_HOME_EMERGENCY_EXIT_HOLD_NS) {
@@ -760,8 +822,29 @@ aura_shared_push_imu_sample(struct aura_shared_state *st,
 		lsr_ts_ns = host_sync_ts_ns;
 	}
 	st->latest_imu_orientation = oriented;
+	st->latest_imu_host_ts_ns = host_ts_ns;
 	st->latest_imu_lsr_ts_ns = lsr_ts_ns;
 	st->has_latest_imu_pose = true;
+
+	// Prepare factory-calibrated IMU_0 sample for Basalt 6DoF SLAM in the exact same host_minus_glasses_ns domain
+	// as `aura_shared_push_stereo_frame` (`0xDEADBEAF` exposure timestamps).
+	struct xrt_imu_sink *slam_imu_sink = NULL;
+	struct xrt_imu_sample slam_imu_sample = {0};
+	if (!st->shutting_down && st->clock_offset_valid && st->tracking_sinks_ready &&
+	    st->tracking_sinks.imus[0] != NULL && glasses_ts_ns > 0) {
+		int64_t mapped_slam_ns = (int64_t)glasses_ts_ns + st->host_minus_glasses_ns;
+		if (mapped_slam_ns > 0 && (uint64_t)mapped_slam_ns > st->last_slam_imu_ts_ns) {
+			st->last_slam_imu_ts_ns = (uint64_t)mapped_slam_ns;
+			slam_imu_sink = st->tracking_sinks.imus[0];
+			slam_imu_sample.timestamp_ns = mapped_slam_ns;
+			slam_imu_sample.accel_m_s2.x = (double)accel_imu.x;
+			slam_imu_sample.accel_m_s2.y = (double)accel_imu.y;
+			slam_imu_sample.accel_m_s2.z = (double)accel_imu.z;
+			slam_imu_sample.gyro_rad_secs.x = (double)gyro_imu.x;
+			slam_imu_sample.gyro_rad_secs.y = (double)gyro_imu.y;
+			slam_imu_sample.gyro_rad_secs.z = (double)gyro_imu.z;
+		}
+	}
 
 	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
 	rel.relation_flags = (enum xrt_space_relation_flags)(XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
@@ -772,6 +855,10 @@ aura_shared_push_imu_sample(struct aura_shared_state *st,
 	math_quat_rotate_derivative(&oriented, &st->smoothed_gyro_rad_s, &rel.angular_velocity);
 
 	os_mutex_unlock(&st->mutex);
+
+	if (slam_imu_sink != NULL) {
+		xrt_sink_push_imu(slam_imu_sink, &slam_imu_sample);
+	}
 
 #if defined(XRT_OS_OSX)
 	if (trigger_emergency_exit) {
@@ -790,11 +877,445 @@ aura_shared_recenter_yaw(struct aura_shared_state *st)
 	os_mutex_lock(&st->mutex);
 	st->yaw_offset = compute_inverse_yaw(&st->fusion.rot);
 	st->has_initial_yaw = true;
+	st->slam_recenter_pending = true;
 	if (st->has_latest_imu_pose) {
 		math_quat_rotate(&st->yaw_offset, &st->fusion.rot, &st->latest_imu_orientation);
 		math_quat_normalize(&st->latest_imu_orientation);
 	}
 	os_mutex_unlock(&st->mutex);
+}
+
+static bool
+vec3_is_finite_bounded(const struct xrt_vec3 *v, float max_abs)
+{
+	return isfinite(v->x) && isfinite(v->y) && isfinite(v->z) && fabsf(v->x) <= max_abs &&
+	       fabsf(v->y) <= max_abs && fabsf(v->z) <= max_abs;
+}
+
+/*!
+ * Query Basalt 6DoF SLAM at `at_timestamp_ns` (host monotonic ns) and transform
+ * from Basalt Z-up `IMU_0` into OpenXR Y-up `DISPLAY` (`THIRD_EYE` + recenter offset).
+ * Returns `false` if SLAM is disabled or has not yet converged on its initial VIO state.
+ */
+static bool
+aura_shared_query_slam_display(struct aura_shared_state *st,
+                               int64_t at_timestamp_ns,
+                               struct xrt_space_relation *out_relation)
+{
+#ifdef XRT_FEATURE_SLAM
+	if (st == NULL || !st->slam_active || st->slam == NULL) {
+		return false;
+	}
+
+	struct xrt_space_relation slam_rel = XRT_SPACE_RELATION_ZERO;
+	os_mutex_lock(&st->slam_query_mutex);
+	if (st->slam != NULL && !st->shutting_down) {
+		xrt_tracked_slam_get_tracked_pose(st->slam, at_timestamp_ns, &slam_rel);
+	}
+	os_mutex_unlock(&st->slam_query_mutex);
+
+	const enum xrt_space_relation_flags needed =
+	    (enum xrt_space_relation_flags)(XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
+	                                    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT |
+	                                    XRT_SPACE_RELATION_POSITION_VALID_BIT |
+	                                    XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
+	if ((slam_rel.relation_flags & needed) != needed) {
+		return false;
+	}
+	if (!math_quat_validate_within_1_percent(&slam_rel.pose.orientation) ||
+	    !vec3_is_finite_bounded(&slam_rel.pose.position, 500.0f)) {
+		return false;
+	}
+	math_quat_normalize(&slam_rel.pose.orientation);
+
+	// 1. Transform IMU_0 in Basalt Z-up World -> DISPLAY in OpenXR Y-up World (prior to recentering):
+	struct xrt_space_relation raw_disp_rel = XRT_SPACE_RELATION_ZERO;
+	struct xrt_relation_chain xrc_raw = {0};
+	m_relation_chain_push_pose(&xrc_raw, &st->slam_imu0_from_display);
+	m_relation_chain_push_relation(&xrc_raw, &slam_rel);
+	m_relation_chain_push_pose(&xrc_raw, &k_oxr_from_basalt_world);
+	m_relation_chain_resolve(&xrc_raw, &raw_disp_rel);
+
+	// 2. Seed initial 6DoF origin + horizontal yaw (or apply user recenter) while keeping gravity level.
+	struct xrt_pose recenter = XRT_POSE_IDENTITY;
+	bool newly_tracked = false;
+	os_mutex_lock(&st->mutex);
+	if (!st->slam_origin_seeded || st->slam_recenter_pending) {
+		struct xrt_quat inv_yaw = compute_inverse_yaw(&raw_disp_rel.pose.orientation);
+		struct xrt_vec3 rot_pos = XRT_VEC3_ZERO;
+		math_quat_rotate_vec3(&inv_yaw, &raw_disp_rel.pose.position, &rot_pos);
+		st->slam_recenter_offset.orientation = inv_yaw;
+		st->slam_recenter_offset.position.x = -rot_pos.x;
+		st->slam_recenter_offset.position.y = -rot_pos.y;
+		st->slam_recenter_offset.position.z = -rot_pos.z;
+		if (!st->slam_origin_seeded) {
+			st->slam_origin_seeded = true;
+			newly_tracked = true;
+		}
+		st->slam_recenter_pending = false;
+	}
+	st->slam_tracked = true;
+	recenter = st->slam_recenter_offset;
+	os_mutex_unlock(&st->mutex);
+
+	if (newly_tracked) {
+		U_LOG_IFL_I(st->log_level,
+		            "XREAL Aura: Basalt 6DoF Visual-Inertial SLAM CONVERGED -> 6DoF pose & X1 LSR active!");
+	}
+
+	struct xrt_space_relation final_rel = XRT_SPACE_RELATION_ZERO;
+	struct xrt_relation_chain xrc_final = {0};
+	m_relation_chain_push_relation(&xrc_final, &raw_disp_rel);
+	m_relation_chain_push_pose(&xrc_final, &recenter);
+	m_relation_chain_resolve(&xrc_final, &final_rel);
+	math_quat_normalize(&final_rel.pose.orientation);
+
+	*out_relation = final_rel;
+	return true;
+#else
+	(void)st;
+	(void)at_timestamp_ns;
+	(void)out_relation;
+	return false;
+#endif
+}
+
+static uint32_t
+read_meta_le32(const uint8_t *p)
+{
+	uint32_t v = 0;
+	memcpy(&v, p, 4);
+	return v;
+}
+
+static uint64_t
+read_meta_le64(const uint8_t *p)
+{
+	uint64_t v = 0;
+	memcpy(&v, p, 8);
+	return v;
+}
+
+void
+aura_shared_push_stereo_frame(struct aura_shared_state *st, const uint8_t *uvc_frame_640x1026)
+{
+	if (st == NULL || uvc_frame_640x1026 == NULL) {
+		return;
+	}
+
+	const size_t plane_bytes = (size_t)AURA_CAM_WIDTH * (size_t)AURA_CAM_HEIGHT;
+	const uint8_t *meta = uvc_frame_640x1026 + plane_bytes * 2;
+
+	// X1 `camera_timestamp.ko` hardware shutter latch in row 1024 (`0xDEADBEAF`).
+	size_t moff = 0;
+	if (read_meta_le32(meta + 0) == 0xDEADBEAFu) {
+		moff = 0;
+	} else if (read_meta_le32(meta + 4) == 0xDEADBEAFu) {
+		moff = 4;
+	} else {
+		os_mutex_lock(&st->mutex);
+		st->uvc_bad_frames++;
+		os_mutex_unlock(&st->mutex);
+		return;
+	}
+
+	uint32_t frame_cnt = read_meta_le32(meta + moff + 4);
+	uint64_t exp_ts_ns = read_meta_le64(meta + moff + 20);
+	uint64_t exp_dur_ns = read_meta_le64(meta + moff + 28);
+	if (exp_ts_ns == 0) {
+		return;
+	}
+
+	// `exp_ts_ns` is `BEGINNING_OF_EXPOSURE` in `glasses_ts_ns` clock; add half exposure duration
+	// (fallback to factory `camera_timestamp_alignment_nanoseconds = 1,900,000 ns`).
+	uint64_t align_ns =
+	    (exp_dur_ns > 0 && exp_dur_ns <= UINT64_C(33333333)) ? (exp_dur_ns / 2) : UINT64_C(1900000);
+	uint64_t cam_glasses_ts_ns = exp_ts_ns + align_ns;
+
+	struct xrt_frame_sink *cam0_sink = NULL;
+	struct xrt_frame_sink *cam1_sink = NULL;
+	uint64_t cam_host_ts_ns = 0;
+
+	os_mutex_lock(&st->mutex);
+	st->uvc_stereo_frames++;
+	st->last_uvc_exposure_ns = exp_dur_ns;
+	st->last_uvc_frame_counter = frame_cnt;
+	if (!st->shutting_down && st->clock_offset_valid && st->tracking_sinks_ready) {
+		int64_t mapped = (int64_t)cam_glasses_ts_ns + st->host_minus_glasses_ns;
+		if (mapped > 0 && (uint64_t)mapped > st->last_slam_cam_ts_ns) {
+			cam_host_ts_ns = (uint64_t)mapped;
+			st->last_slam_cam_ts_ns = cam_host_ts_ns;
+			cam0_sink = st->tracking_sinks.cams[0];
+			cam1_sink = st->tracking_sinks.cams[1];
+		}
+	}
+	os_mutex_unlock(&st->mutex);
+
+	if (cam0_sink == NULL || cam1_sink == NULL || cam_host_ts_ns == 0) {
+		return;
+	}
+
+	struct xrt_frame *f0 = NULL;
+	struct xrt_frame *f1 = NULL;
+	u_frame_create_one_off(XRT_FORMAT_L8, AURA_CAM_WIDTH, AURA_CAM_HEIGHT, &f0);
+	u_frame_create_one_off(XRT_FORMAT_L8, AURA_CAM_WIDTH, AURA_CAM_HEIGHT, &f1);
+	if (f0 == NULL || f1 == NULL) {
+		xrt_frame_reference(&f0, NULL);
+		xrt_frame_reference(&f1, NULL);
+		return;
+	}
+
+	memcpy(f0->data, uvc_frame_640x1026, plane_bytes);
+	memcpy(f1->data, uvc_frame_640x1026 + plane_bytes, plane_bytes);
+	f0->timestamp = cam_host_ts_ns;
+	f1->timestamp = cam_host_ts_ns;
+	f0->source_timestamp = cam_glasses_ts_ns;
+	f1->source_timestamp = cam_glasses_ts_ns;
+	f0->source_sequence = frame_cnt;
+	f1->source_sequence = frame_cnt;
+
+	// Basalt VIT enforces strict cam0 -> cam1 push order with identical timestamps.
+	xrt_sink_push_frame(cam0_sink, f0);
+	xrt_sink_push_frame(cam1_sink, f1);
+
+	xrt_frame_reference(&f0, NULL);
+	xrt_frame_reference(&f1, NULL);
+}
+
+void
+aura_shared_setup_slam_and_hand_tracking(struct aura_shared_state *st,
+                                         struct xrt_frame_context *xfctx,
+                                         struct xrt_device *hmd,
+                                         struct xrt_device **out_ht_device)
+{
+	if (out_ht_device != NULL) {
+		*out_ht_device = NULL;
+	}
+	if (st == NULL || hmd == NULL || (!st->slam_wanted && !st->hand_tracking_wanted)) {
+		return;
+	}
+
+	if (xfctx == NULL) {
+		xfctx = &st->own_xfctx;
+		st->own_xfctx_active = true;
+	}
+
+	/*
+	 * Verified factory stereo fisheye calibration from `openpx_runtime_records` &
+	 * `glasses_calibration_device_profile.textproto`:
+	 *   cam0 = `trackingC` (Left, top 640x512), cam1 = `trackingD` (Right, bottom 640x512).
+	 *   OpenPX `IMU_0_t_CAMERA_tracking{C,D}` stores translation `p` in `IMU_0` meters and
+	 *   orientation `q` in JPL (`Hamilton q_imu_cam = (-qx, -qy, -qz, qw)`).
+	 */
+	const double fx0 = 238.72111511230469;
+	const double fy0 = 238.69480895996094;
+	const double cx0 = 326.76925659179688 + fx0 * 0.0013584927655756474;
+	const double cy0 = 253.16748046875 + fy0 * 0.0029332190752029419;
+	const double kb0[4] = {-0.00045283, +0.00796613, -0.00834916, +0.00129955};
+	const float rd_max0 = 1.4497478f;
+
+	const double fx1 = 237.59829711914062;
+	const double fy1 = 237.77188110351562;
+	const double cx1 = 311.32843017578125 + fx1 * (-0.00090400263434275985);
+	const double cy1 = 261.78457641601562 + fy1 * 0.0014266053913161159;
+	const double kb1[4] = {+0.01001440, -0.00900410, +0.00138913, -0.00052878};
+	const float rd_max1 = 1.3952398f;
+
+	struct xrt_pose P_imu_c0 = {
+	    .orientation = {.x = -0.99989544f, .y = -0.01273086f, .z = +0.00228055f, .w = +0.00646761f},
+	    .position = {-0.00786451f, +0.00292922f, -0.00235690f},
+	};
+	struct xrt_pose P_imu_c1 = {
+	    .orientation = {.x = -0.99610518f, .y = -0.00671478f, .z = -0.08757431f, .w = +0.00775432f},
+	    .position = {+0.12819241f, +0.00543593f, +0.00866463f},
+	};
+	math_quat_normalize(&P_imu_c0.orientation);
+	math_quat_normalize(&P_imu_c1.orientation);
+
+	// OpenCV stereo extrinsics `P_c1_c0` (`cam0_cv` -> `cam1_cv`, `t.x ≈ -0.136 m`):
+	struct xrt_pose P_c1_imu = XRT_POSE_IDENTITY;
+	struct xrt_pose P_c1_c0 = XRT_POSE_IDENTITY;
+	math_pose_invert(&P_imu_c1, &P_c1_imu);
+	math_pose_transform(&P_c1_imu, &P_imu_c0, &P_c1_c0);
+	math_quat_normalize(&P_c1_c0.orientation);
+	struct xrt_matrix_3x3 R_c1_c0 = {0};
+	math_matrix_3x3_from_quat(&P_c1_c0.orientation, &R_c1_c0);
+
+	struct t_stereo_camera_calibration *stereo_calib = NULL;
+	t_stereo_camera_calibration_alloc(&stereo_calib, T_DISTORTION_FISHEYE_KB4);
+	stereo_calib->view[0].image_size_pixels.w = AURA_CAM_WIDTH;
+	stereo_calib->view[0].image_size_pixels.h = AURA_CAM_HEIGHT;
+	t_camera_calibration_fill_intrinsics(&stereo_calib->view[0], fx0, fy0, cx0, cy0);
+	stereo_calib->view[0].kb4.k1 = kb0[0];
+	stereo_calib->view[0].kb4.k2 = kb0[1];
+	stereo_calib->view[0].kb4.k3 = kb0[2];
+	stereo_calib->view[0].kb4.k4 = kb0[3];
+
+	stereo_calib->view[1].image_size_pixels.w = AURA_CAM_WIDTH;
+	stereo_calib->view[1].image_size_pixels.h = AURA_CAM_HEIGHT;
+	t_camera_calibration_fill_intrinsics(&stereo_calib->view[1], fx1, fy1, cx1, cy1);
+	stereo_calib->view[1].kb4.k1 = kb1[0];
+	stereo_calib->view[1].kb4.k2 = kb1[1];
+	stereo_calib->view[1].kb4.k3 = kb1[2];
+	stereo_calib->view[1].kb4.k4 = kb1[3];
+
+	stereo_calib->camera_translation[0] = (double)P_c1_c0.position.x;
+	stereo_calib->camera_translation[1] = (double)P_c1_c0.position.y;
+	stereo_calib->camera_translation[2] = (double)P_c1_c0.position.z;
+	for (int r = 0; r < 3; r++) {
+		for (int c = 0; c < 3; c++) {
+			stereo_calib->camera_rotation[r][c] = (double)R_c1_c0.v[r * 3 + c];
+		}
+	}
+
+	struct xrt_slam_sinks *slam_sinks = NULL;
+
+#ifdef XRT_FEATURE_SLAM
+	if (st->slam_wanted) {
+		struct t_slam_calibration slam_calib = {0};
+		slam_calib.cam_count = 2;
+		// EP 0x87 and gRPC deliver factory-decimated ICM-45686 samples at 500 Hz (2.0 ms period).
+		slam_calib.imu.frequency = 500.0;
+		slam_calib.imu.base.accel.transform[0][0] = 1.0;
+		slam_calib.imu.base.accel.transform[1][1] = 1.0;
+		slam_calib.imu.base.accel.transform[2][2] = 1.0;
+		slam_calib.imu.base.gyro.transform[0][0] = 1.0;
+		slam_calib.imu.base.gyro.transform[1][1] = 1.0;
+		slam_calib.imu.base.gyro.transform[2][2] = 1.0;
+		for (int k = 0; k < 3; k++) {
+			// Continuous-time noise densities (scaled by 2x over bench floor for optical/mount tolerance).
+			slam_calib.imu.base.accel.noise_std[k] = 0.00244;
+			slam_calib.imu.base.accel.bias_std[k] = 0.00281;
+			slam_calib.imu.base.gyro.noise_std[k] = 0.00019;
+			slam_calib.imu.base.gyro.bias_std[k] = 0.000033;
+		}
+
+		slam_calib.cams[0].base = stereo_calib->view[0];
+		math_matrix_4x4_isometry_from_pose(&P_imu_c0, &slam_calib.cams[0].T_imu_cam);
+		slam_calib.cams[0].frequency = 30.0;
+
+		slam_calib.cams[1].base = stereo_calib->view[1];
+		math_matrix_4x4_isometry_from_pose(&P_imu_c1, &slam_calib.cams[1].T_imu_cam);
+		slam_calib.cams[1].frequency = 30.0;
+
+		struct t_slam_tracker_config cfg = {0};
+		t_slam_fill_default_config(&cfg);
+		cfg.cam_count = 2;
+		cfg.slam_calib = &slam_calib;
+		cfg.submit_from_start = true;
+
+		if (t_slam_create(xfctx, &cfg, &st->slam, &slam_sinks) == 0 && st->slam != NULL && slam_sinks != NULL) {
+			if (t_slam_start(st->slam) == 0) {
+				st->slam_active = true;
+				U_LOG_IFL_I(st->log_level,
+				            "XREAL Aura: Basalt 6DoF Visual-Inertial SLAM started (2x 640x512 KB4 + 2 kHz ICM-45686)!");
+			} else {
+				U_LOG_IFL_W(st->log_level, "XREAL Aura: t_slam_start failed; continuing in 3DoF mode");
+				st->slam = NULL;
+				slam_sinks = NULL;
+			}
+		} else {
+			U_LOG_IFL_W(st->log_level,
+			            "XREAL Aura: unable to initialize Basalt VIT SLAM (check ~/.local/lib/libbasalt.dylib); "
+			            "continuing in 3DoF mode");
+			st->slam = NULL;
+			slam_sinks = NULL;
+		}
+	}
+#endif
+
+	struct xrt_slam_sinks *hand_sinks = NULL;
+#ifdef XRT_BUILD_DRIVER_HANDTRACKING
+	if (st->hand_tracking_wanted) {
+		struct t_camera_extra_info extra = {0};
+		const float cx_arr[2] = {(float)cx0, (float)cx1};
+		const float cy_arr[2] = {(float)cy0, (float)cy1};
+		const float fx_arr[2] = {(float)fx0, (float)fx1};
+		const float rd_arr[2] = {rd_max0, rd_max1};
+		for (int i = 0; i < 2; i++) {
+			extra.views[i].camera_orientation = CAMERA_ORIENTATION_0;
+			extra.views[i].boundary_type = HT_IMAGE_BOUNDARY_CIRCLE;
+			extra.views[i].boundary.circle.normalized_center = (struct xrt_vec2){
+			    cx_arr[i] / (float)AURA_CAM_WIDTH,
+			    cy_arr[i] / (float)AURA_CAM_HEIGHT,
+			};
+			extra.views[i].boundary.circle.normalized_radius = (fx_arr[i] * rd_arr[i]) / (float)AURA_CAM_WIDTH;
+		}
+
+		struct t_hand_tracking_create_info ht_info = {
+		    .cams_info = extra,
+		    .masks_sink = (slam_sinks != NULL) ? slam_sinks->masks[0] : NULL,
+		};
+
+		struct xrt_device *raw_ht = NULL;
+		if (ht_device_create(xfctx, stereo_calib, ht_info, &hand_sinks, &raw_ht) == 0 && raw_ht != NULL &&
+		    hand_sinks != NULL) {
+			/*
+			 * Mercury outputs hand poses in `cam0_oxr` (`+X right, +Y up, -Z forward`).
+			 * `multi_create_tracking_override` inverts `offset` into `offset_inv = P_disp_cam0_oxr`, so
+			 * `offset` must be `P_cam0_oxr_disp = (P_disp_imu * P_imu_c0_cv * R_x(180))^-1`.
+			 */
+			struct xrt_pose Rx180 = {
+			    .orientation = {.x = 1.0f, .y = 0.0f, .z = 0.0f, .w = 0.0f},
+			    .position = {0.0f, 0.0f, 0.0f},
+			};
+			struct xrt_pose P_imu_c0_oxr = XRT_POSE_IDENTITY;
+			math_pose_transform(&P_imu_c0, &Rx180, &P_imu_c0_oxr);
+
+			struct xrt_pose P_disp_imu = XRT_POSE_IDENTITY;
+			math_pose_invert(&st->slam_imu0_from_display, &P_disp_imu);
+
+			struct xrt_pose P_disp_c0_oxr = XRT_POSE_IDENTITY;
+			math_pose_transform(&P_disp_imu, &P_imu_c0_oxr, &P_disp_c0_oxr);
+
+			struct xrt_pose P_c0_oxr_disp = XRT_POSE_IDENTITY;
+			math_pose_invert(&P_disp_c0_oxr, &P_c0_oxr_disp);
+			math_quat_normalize(&P_c0_oxr_disp.orientation);
+
+			struct xrt_device *attached_ht = multi_create_tracking_override(
+			    XRT_TRACKING_OVERRIDE_ATTACHED, raw_ht, hmd, XRT_INPUT_GENERIC_HEAD_POSE, &P_c0_oxr_disp);
+			if (attached_ht != NULL) {
+				st->hand_tracking_active = true;
+				if (out_ht_device != NULL) {
+					*out_ht_device = attached_ht;
+				}
+				U_LOG_IFL_I(st->log_level,
+				            "XREAL Aura: Mercury stereo fisheye optical hand tracking started (XR_EXT_hand_tracking)!");
+			} else {
+				xrt_device_destroy(&raw_ht);
+				hand_sinks = NULL;
+			}
+		} else {
+			U_LOG_IFL_W(st->log_level,
+			            "XREAL Aura: unable to initialize Mercury hand tracking (check ~/.local/share/monado/hand-tracking-models)");
+			hand_sinks = NULL;
+		}
+	}
+#endif
+
+	t_stereo_camera_calibration_reference(&stereo_calib, NULL);
+
+	struct xrt_slam_sinks entry = {0};
+	if (slam_sinks != NULL && hand_sinks != NULL) {
+		struct xrt_frame_sink *split0 = NULL;
+		struct xrt_frame_sink *split1 = NULL;
+		u_sink_split_create(xfctx, slam_sinks->cams[0], hand_sinks->cams[0], &split0);
+		u_sink_split_create(xfctx, slam_sinks->cams[1], hand_sinks->cams[1], &split1);
+		entry = *slam_sinks;
+		entry.cams[0] = split0;
+		entry.cams[1] = split1;
+	} else if (slam_sinks != NULL) {
+		entry = *slam_sinks;
+	} else if (hand_sinks != NULL) {
+		entry = *hand_sinks;
+	}
+
+	if (entry.cams[0] != NULL && entry.cams[1] != NULL) {
+		os_mutex_lock(&st->mutex);
+		st->tracking_sinks = entry;
+		st->tracking_sinks_ready = true;
+		os_mutex_unlock(&st->mutex);
+	}
 }
 
 static uint32_t
@@ -851,6 +1372,9 @@ aura_shared_encode_lsr_pixels(struct aura_shared_state *st,
 	struct xrt_vec3 p_render = render_head_pose ? render_head_pose->position : (struct xrt_vec3)XRT_VEC3_ZERO;
 
 	struct xrt_quat q_base = q_render;
+	struct xrt_vec3 p_base = p_render;
+	struct xrt_vec3 v_base = XRT_VEC3_ZERO;
+	uint64_t base_host_ts_ns = 0;
 	uint64_t base_ts_ns = 0;
 	bool ready_for_lsr = false;
 	struct aura_grpc_client *notify_grpc = NULL;
@@ -859,6 +1383,7 @@ aura_shared_encode_lsr_pixels(struct aura_shared_state *st,
 	if (st->usb_timesync_converged && st->has_latest_imu_pose && st->latest_imu_lsr_ts_ns > 0 &&
 	    st->has_initial_yaw) {
 		q_base = st->latest_imu_orientation;
+		base_host_ts_ns = st->latest_imu_host_ts_ns;
 		base_ts_ns = st->latest_imu_lsr_ts_ns;
 		// Guarantee strictly increasing timestamp_ns (dt >= 1 ms > 0) so NRPerception's tracking
 		// filter never divides by dt == 0 if two VBlanks ever sample the same IMU packet.
@@ -873,6 +1398,18 @@ aura_shared_encode_lsr_pixels(struct aura_shared_state *st,
 		}
 	}
 	os_mutex_unlock(&st->mutex);
+
+	if (ready_for_lsr && base_host_ts_ns > 0 && st->slam_active) {
+		struct xrt_space_relation base_slam_rel = XRT_SPACE_RELATION_ZERO;
+		if (aura_shared_query_slam_display(st, (int64_t)base_host_ts_ns, &base_slam_rel)) {
+			q_base = base_slam_rel.pose.orientation;
+			p_base = base_slam_rel.pose.position;
+			if ((base_slam_rel.relation_flags & XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT) != 0 &&
+			    vec3_is_finite_bounded(&base_slam_rel.linear_velocity, 50.0f)) {
+				v_base = base_slam_rel.linear_velocity;
+			}
+		}
+	}
 
 	if (!ready_for_lsr) {
 		// Before USB interface 7 time-sync (`NRRgbCameraSetHostTimeOffset`) converges, emit an
@@ -946,9 +1483,13 @@ aura_shared_encode_lsr_pixels(struct aura_shared_state *st,
 	put_f64_le(wire + 0x38, (double)q_base.z);
 	put_f64_le(wire + 0x40, (double)q_base.w);
 
-	put_f32_le(wire + 0x48, p_render.x);
-	put_f32_le(wire + 0x4c, p_render.y);
-	put_f32_le(wire + 0x50, p_render.z);
+	put_f32_le(wire + 0x48, p_base.x);
+	put_f32_le(wire + 0x4c, p_base.y);
+	put_f32_le(wire + 0x50, p_base.z);
+
+	put_f32_le(wire + 0x54, v_base.x);
+	put_f32_le(wire + 0x58, v_base.y);
+	put_f32_le(wire + 0x5c, v_base.z);
 
 	// +0x78 is RIGHT eye (fovs[1]), +0x88 is LEFT eye (fovs[0])!
 	put_f32_le(wire + 0x78, fovs[1].angle_left);
@@ -984,6 +1525,14 @@ aura_shared_get_head_pose(struct aura_shared_state *st,
                           int64_t at_timestamp_ns,
                           struct xrt_space_relation *out_relation)
 {
+	if (st != NULL && st->slam_active) {
+		struct xrt_space_relation slam_disp_rel = XRT_SPACE_RELATION_ZERO;
+		if (aura_shared_query_slam_display(st, at_timestamp_ns, &slam_disp_rel)) {
+			*out_relation = slam_disp_rel;
+			return;
+		}
+	}
+
 	struct xrt_space_relation rel = XRT_SPACE_RELATION_ZERO;
 	const enum xrt_space_relation_flags valid_flags =
 	    (enum xrt_space_relation_flags)(XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
@@ -992,7 +1541,7 @@ aura_shared_get_head_pose(struct aura_shared_state *st,
 
 	m_relation_history_get(st->relation_hist, at_timestamp_ns, &rel);
 	rel.relation_flags = (enum xrt_space_relation_flags)(rel.relation_flags | valid_flags);
-	rel.pose.position = (struct xrt_vec3)XRT_VEC3_ZERO; // 3DoF only
+	rel.pose.position = (struct xrt_vec3)XRT_VEC3_ZERO; // 3DoF fallback while SLAM initializes or when disabled
 
 	if (math_quat_dot(&rel.pose.orientation, &rel.pose.orientation) > 0.0f) {
 		math_quat_normalize(&rel.pose.orientation);
@@ -1038,7 +1587,8 @@ aura_shared_set_button(struct aura_shared_state *st,
 			} else if (prev && !st->home_recenter_latch && st->home_press_start_ns > 0 &&
 			           now_ns >= st->home_press_start_ns + AURA_HOME_RECENTER_HOLD_NS) {
 				st->yaw_offset = compute_inverse_yaw(&st->fusion.rot);
-				U_LOG_IFL_I(st->log_level, "XREAL Aura: Home long-press -> recentered 3DoF yaw");
+				st->slam_recenter_pending = true;
+				U_LOG_IFL_I(st->log_level, "XREAL Aura: Home long-press -> recentered yaw / 6DoF origin");
 			}
 			st->home_press_start_ns = 0;
 			st->home_recenter_latch = false;

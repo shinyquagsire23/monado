@@ -161,9 +161,12 @@ if(XRT_BUILD_DRIVER_XREAL_AURA)
 	    xreal_aura/aura_controller.c
 	    )
 	if(APPLE)
-		list(APPEND XREAL_AURA_SOURCES xreal_aura/aura_buttons_macos.m)
+		list(APPEND XREAL_AURA_SOURCES xreal_aura/aura_buttons_macos.m xreal_aura/aura_uvc_macos.m)
 		set_source_files_properties(
 			xreal_aura/aura_buttons_macos.m PROPERTIES COMPILE_OPTIONS "-fno-objc-arc"
+			)
+		set_source_files_properties(
+			xreal_aura/aura_uvc_macos.m PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-Wno-deprecated-declarations"
 			)
 	endif()
 	add_library(drv_xreal_aura STATIC ${XREAL_AURA_SOURCES})
@@ -173,17 +176,25 @@ if(XRT_BUILD_DRIVER_XREAL_AURA)
 			xrt-interfaces
 			aux_os
 			aux_util
+			aux_util_sink
 			aux_math
+			aux_tracking
+			drv_multi
 			OpenSSL::SSL
 			OpenSSL::Crypto
 			${LIBUSB1_LIBRARIES}
 		)
+	if(XRT_BUILD_DRIVER_HANDTRACKING)
+		target_link_libraries(drv_xreal_aura PRIVATE drv_ht drv_cemu)
+	endif()
 	target_include_directories(drv_xreal_aura PUBLIC ${LIBUSB1_INCLUDE_DIRS})
 	if(APPLE)
 		target_link_libraries(
 			drv_xreal_aura
 			PRIVATE
 				"-framework IOKit"
+				"-framework IOUSBHost"
+				"-framework Foundation"
 				"-framework CoreFoundation"
 				"-framework CoreGraphics"
 				"-framework Cocoa"

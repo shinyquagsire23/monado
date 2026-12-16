@@ -13,16 +13,19 @@
 #include "util/u_logging.h"
 #include "vit/vit_interface.h"
 
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
-#if defined(XRT_OS_LINUX) || defined(XRT_OS_ANDROID)
+#if defined(XRT_OS_LINUX) || defined(XRT_OS_ANDROID) || defined(XRT_OS_OSX)
 #include <dlfcn.h>
 #endif
 
 static inline bool
 vit_get_proc(void *handle, const char *name, void *proc_ptr)
 {
-#if defined(XRT_OS_LINUX) || defined(XRT_OS_ANDROID)
+#if defined(XRT_OS_LINUX) || defined(XRT_OS_ANDROID) || defined(XRT_OS_OSX)
+	dlerror();
 	void *proc = dlsym(handle, name);
 	char *err = dlerror();
 	if (err != NULL) {
@@ -40,10 +43,28 @@ vit_get_proc(void *handle, const char *name, void *proc_ptr)
 bool
 t_vit_bundle_load(struct t_vit_bundle *vit, const char *path)
 {
-#if defined(XRT_OS_LINUX) || defined(XRT_OS_ANDROID)
+#if defined(XRT_OS_LINUX) || defined(XRT_OS_ANDROID) || defined(XRT_OS_OSX)
 	vit->handle = dlopen(path, RTLD_LAZY);
+#ifdef XRT_OS_OSX
+	if (vit->handle == NULL && path != NULL && strchr(path, '/') == NULL) {
+		char candidate[1024];
+		const char *home = getenv("HOME");
+		if (home != NULL) {
+			snprintf(candidate, sizeof(candidate), "%s/.local/lib/%s", home, path);
+			vit->handle = dlopen(candidate, RTLD_LAZY);
+		}
+		if (vit->handle == NULL) {
+			snprintf(candidate, sizeof(candidate), "/opt/homebrew/lib/%s", path);
+			vit->handle = dlopen(candidate, RTLD_LAZY);
+		}
+		if (vit->handle == NULL) {
+			snprintf(candidate, sizeof(candidate), "/usr/local/lib/%s", path);
+			vit->handle = dlopen(candidate, RTLD_LAZY);
+		}
+	}
+#endif
 	if (vit->handle == NULL) {
-		U_LOG_E("Failed to open VIT library: %s", dlerror());
+		U_LOG_E("Failed to open VIT library '%s': %s", path ? path : "(null)", dlerror());
 		return false;
 	}
 #else
@@ -98,7 +119,7 @@ t_vit_bundle_load(struct t_vit_bundle *vit, const char *path)
 void
 t_vit_bundle_unload(struct t_vit_bundle *vit)
 {
-#if defined(XRT_OS_LINUX) || defined(XRT_OS_ANDROID)
+#if defined(XRT_OS_LINUX) || defined(XRT_OS_ANDROID) || defined(XRT_OS_OSX)
 	dlclose(vit->handle);
 #else
 #error "Unknown platform"

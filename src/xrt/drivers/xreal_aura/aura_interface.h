@@ -9,6 +9,7 @@
 #pragma once
 
 #include "xrt/xrt_device.h"
+#include "xrt/xrt_frame.h"
 #include "xrt/xrt_prober.h"
 #include "util/u_logging.h"
 
@@ -69,10 +70,13 @@ xreal_aura_is_present(enum u_logging_level log_level);
  * gate, factory `FORMAT_V1_CBC` distortion meshes, and physical temple buttons.
  */
 int
-xreal_aura_create_devices(enum u_logging_level log_level,
+xreal_aura_create_devices(struct xrt_frame_context *xfctx,
+                          enum u_logging_level log_level,
                           struct xrt_device **out_hmd,
                           struct xrt_device **out_left_ctrl,
-                          struct xrt_device **out_right_ctrl);
+                          struct xrt_device **out_right_ctrl,
+                          struct xrt_device **out_ht_left,
+                          struct xrt_device **out_ht_right);
 
 #ifdef __cplusplus
 }

@@ -59,9 +59,11 @@ get_temp_path_w(DWORD out_path_size, LPWSTR out_path)
 }
 #endif
 
-#ifdef XRT_OS_LINUX
+#if defined(XRT_OS_LINUX) || defined(XRT_OS_OSX)
 #include <sys/stat.h>
+#ifdef XRT_OS_LINUX
 #include <linux/limits.h>
+#endif
 
 static int
 mkpath(const char *path)
@@ -229,7 +231,7 @@ u_file_get_hand_tracking_models_dir(char *out_path, size_t out_path_size)
 	return ret;
 }
 
-#endif /* XRT_OS_LINUX */
+#endif /* XRT_OS_LINUX || XRT_OS_OSX */
 
 int
 u_file_get_runtime_dir(char *out_path, size_t out_path_size)

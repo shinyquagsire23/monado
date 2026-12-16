@@ -12,6 +12,10 @@
 #include "aura_interface.h"
 #include "aura_internal.h"
 
+#ifdef XRT_BUILD_DRIVER_HANDTRACKING
+#include "../ht_ctrl_emu/ht_ctrl_emu_interface.h"
+#endif
+
 #include "math/m_api.h"
 #include "math/m_mathinclude.h"
 
@@ -28,6 +32,7 @@
 #include <string.h>
 
 DEBUG_GET_ONCE_FLOAT_OPTION(aura_photon_offset_ms, "AURA_PHOTON_OFFSET_MS", -1.0f)
+DEBUG_GET_ONCE_BOOL_OPTION(aura_ht_ctrl_emu, "AURA_HT_CTRL_EMU", false)
 
 struct aura_hmd
 {
@@ -428,6 +433,11 @@ aura_hmd_create(struct aura_shared_state *st)
 	u_var_add_f32(hmd, &hmd->ipd_m, "IPD (m)");
 	u_var_add_ro_u64(hmd, &st->usb_imu_samples, "2 kHz USB IMU samples");
 	u_var_add_ro_u64(hmd, &st->grpc_imu_samples, "gRPC fallback IMU samples");
+	u_var_add_ro_u64(hmd, &st->uvc_stereo_frames, "UVC stereo frames (EP 0x83)");
+	u_var_add_ro_u64(hmd, &st->last_uvc_exposure_ns, "UVC exposure (ns)");
+	u_var_add_ro_u8(hmd, (uint8_t *)&st->slam_active, "Basalt 6DoF SLAM active");
+	u_var_add_ro_u8(hmd, (uint8_t *)&st->slam_tracked, "Basalt 6DoF SLAM tracked");
+	u_var_add_ro_u8(hmd, (uint8_t *)&st->hand_tracking_active, "Mercury hand tracking active");
 	u_var_add_ro_vec3_f32(hmd, &st->last_gyro_rad_s, "Gyro (rad/s, THIRD_EYE)");
 	u_var_add_ro_vec3_f32(hmd, &st->last_accel_m_s2, "Accel (m/s^2, THIRD_EYE)");
 	u_var_add_ro_f32(hmd, &st->last_temp_c, "IMU Temp (C)");
@@ -436,42 +446,80 @@ aura_hmd_create(struct aura_shared_state *st)
 	u_var_add_ro_u8(hmd, (uint8_t *)&st->hw_lsr_enabled, "On-glasses X1 HW LSR");
 	hmd->recenter_btn.cb = aura_recenter_btn_cb;
 	hmd->recenter_btn.ptr = hmd;
-	u_var_add_button(hmd, &hmd->recenter_btn, "Recenter 3DoF Yaw");
+	u_var_add_button(hmd, &hmd->recenter_btn, "Recenter Yaw / 6DoF Origin");
 
 	return &hmd->base;
 }
 
 int
-xreal_aura_create_devices(enum u_logging_level log_level,
+xreal_aura_create_devices(struct xrt_frame_context *xfctx,
+                          enum u_logging_level log_level,
                           struct xrt_device **out_hmd,
                           struct xrt_device **out_left_ctrl,
-                          struct xrt_device **out_right_ctrl)
+                          struct xrt_device **out_right_ctrl,
+                          struct xrt_device **out_ht_left,
+                          struct xrt_device **out_ht_right)
 {
+	if (out_ht_left != NULL) {
+		*out_ht_left = NULL;
+	}
+	if (out_ht_right != NULL) {
+		*out_ht_right = NULL;
+	}
+
 	struct aura_shared_state *st = aura_shared_create(log_level);
 	if (st == NULL) {
 		return -1;
 	}
 
 	struct xrt_device *hmd = aura_hmd_create(st);
-	struct xrt_device *left_ctrl = aura_controller_create(st, XRT_DEVICE_TYPE_LEFT_HAND_CONTROLLER);
-	struct xrt_device *right_ctrl = aura_controller_create(st, XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER);
+	if (hmd == NULL) {
+		aura_shared_release(st);
+		return -1;
+	}
+
+	struct xrt_device *ht_dev = NULL;
+	aura_shared_setup_slam_and_hand_tracking(st, xfctx, hmd, &ht_dev);
+	hmd->supported.position_tracking = st->slam_active;
+
+	struct xrt_device *ht_left = NULL;
+	struct xrt_device *ht_right = NULL;
+#ifdef XRT_BUILD_DRIVER_HANDTRACKING
+	if (ht_dev != NULL && debug_get_bool_option_aura_ht_ctrl_emu()) {
+		struct xrt_device *two_hands[2] = {NULL, NULL};
+		cemu_devices_create(hmd, ht_dev, two_hands);
+		ht_left = two_hands[0];
+		ht_right = two_hands[1];
+	} else
+#endif
+	    if (ht_dev != NULL) {
+		ht_left = ht_dev;
+		ht_right = ht_dev;
+	}
+
+	struct xrt_device *left_ctrl = NULL;
+	struct xrt_device *right_ctrl = NULL;
+	if (ht_left != NULL && ht_left != ht_right && debug_get_bool_option_aura_ht_ctrl_emu()) {
+		// Pinch/aim controller emulation explicitly requested over temple companion controllers.
+		left_ctrl = NULL;
+		right_ctrl = NULL;
+	} else {
+		left_ctrl = aura_controller_create(st, XRT_DEVICE_TYPE_LEFT_HAND_CONTROLLER);
+		right_ctrl = aura_controller_create(st, XRT_DEVICE_TYPE_RIGHT_HAND_CONTROLLER);
+	}
 
 	// Release our initial creator reference; HMD + controllers each hold their own retained reference.
 	aura_shared_release(st);
 
-	if (hmd == NULL) {
-		if (left_ctrl) {
-			xrt_device_destroy(&left_ctrl);
-		}
-		if (right_ctrl) {
-			xrt_device_destroy(&right_ctrl);
-		}
-		return -1;
-	}
-
 	*out_hmd = hmd;
 	*out_left_ctrl = left_ctrl;
 	*out_right_ctrl = right_ctrl;
+	if (out_ht_left != NULL) {
+		*out_ht_left = ht_left;
+	}
+	if (out_ht_right != NULL) {
+		*out_ht_right = ht_right;
+	}
 	return 0;
 }
 
